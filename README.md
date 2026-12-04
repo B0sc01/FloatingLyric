@@ -2,6 +2,8 @@
 
 一款极简、轻量的 macOS 原生桌面悬浮歌词工具。纯 Swift / SwiftUI 编写，零第三方依赖，支持全屏应用与跨桌面稳定悬浮、鼠标穿透锁定以及多词库自动匹配。
 
+![FloatingLyric 效果预览](docs/preview.png)
+
 ## 核心特性
 
 - **全屏 & 跨桌面（Spaces）稳定跟随**：基于独立 `NSPanel` 与后台代理模式（`LSUIElement`），不占用 Dock 栏，切换桌面或进入全屏应用/全屏视频时歌词依然稳定置顶显示。
