@@ -86,16 +86,22 @@ nonisolated final class MediaRemoteReader: @unchecked Sendable {
     }
 }
 
-/// 2. 通过 macOS 标准辅助功能（AXUIElement）读取 QQ 音乐播放栏信息（兼容 macOS 15.4+）
+/// 2. 通过 macOS 辅助功能（AXUIElement）精准读取 QQ 音乐 Mac 版的播放状态（兼容 macOS 15.4+）
+/// 实测 QQ 音乐结构：AXMainWindow -> AXDescription="播放控制栏" ->
+///   - AXDescription = "歌曲名：<歌名> - 歌手名：<歌手>"
+///   - AXDescription = "暂停"（正在播放） / "播放"（已暂停）
+///   - AXMenuBar -> "播放控制" -> "暂停" / "播放"
 nonisolated final class QQMusicAccessibilityReader: @unchecked Sendable {
     static let bundleIdentifiers: Set<String> = [
         "com.tencent.QQMusicMac",
         "com.tencent.QQMusic"
     ]
 
-    private var lastObservedPosition: Double = -1
-    private var lastPositionChangeDate: Date = .distantPast
-    private var lastTrackKey: String = ""
+    // QQ 音乐辅助功能树未暴露进度条秒数，通过切歌/暂停状态维护本地计时器
+    private var trackedKey: String = ""
+    private var accumulatedPosition: Double = 0.0
+    private var playStartDate: Date?
+    private var wasPlaying: Bool = false
 
     static func isAccessibilityTrusted() -> Bool {
         AXIsProcessTrusted()
@@ -115,131 +121,153 @@ nonisolated final class QQMusicAccessibilityReader: @unchecked Sendable {
         guard AXIsProcessTrusted() else { return nil }
 
         let appElement = AXUIElementCreateApplication(pid)
-        guard let windows = copyAttribute(appElement, kAXWindowsAttribute) as? [AXUIElement],
-              !windows.isEmpty else {
-            return nil
+
+        // 1. 获取主窗口（QQ 音乐的 kAXWindowsAttribute 可能为空，必须优先读 kAXMainWindowAttribute / kAXFocusedWindowAttribute）
+        var candidateWindows: [AXUIElement] = []
+        if let mainWin = copyAXElement(appElement, kAXMainWindowAttribute) {
+            candidateWindows.append(mainWin)
         }
-
-        // 遍历 QQ 音乐主窗口的辅助功能树，提取底部播放栏信息
-        var foundPauseButton = false
-        var foundPlayButton = false
-        var currentSeconds: Double?
-        var totalSeconds: Double?
-        var candidateTexts: [(text: String, y: CGFloat, x: CGFloat)] = []
-
-        for window in windows.prefix(2) {
-            var queue: [(AXUIElement, Int)] = [(window, 0)]
-            var visited = 0
-            let maxNodes = 400
-
-            while !queue.isEmpty && visited < maxNodes {
-                let (element, depth) = queue.removeFirst()
-                visited += 1
-
-                let role = (copyAttribute(element, kAXRoleAttribute) as? String) ?? ""
-                let title = (copyAttribute(element, kAXTitleAttribute) as? String) ?? ""
-                let desc = (copyAttribute(element, kAXDescriptionAttribute) as? String) ?? ""
-                let valueStr = (copyAttribute(element, kAXValueAttribute) as? String) ?? ""
-                let help = (copyAttribute(element, kAXHelpAttribute) as? String) ?? ""
-
-                if role == kAXButtonRole as String {
-                    let combined = "\(title) \(desc) \(help)".lowercased()
-                    if combined.contains("暂停") || combined.contains("pause") {
-                        foundPauseButton = true
-                    } else if combined == "播放" || combined.contains("播放 ") || combined.hasPrefix("播放") || combined == "play" {
-                        foundPlayButton = true
-                    }
-                }
-
-                // 识别时间文本，例如 "01:23 / 03:52" 或单独的 "01:23"
-                let textCandidate = !valueStr.isEmpty ? valueStr : (!title.isEmpty ? title : desc)
-                let trimmed = textCandidate.trimmingCharacters(in: .whitespacesAndNewlines)
-
-                if !trimmed.isEmpty && (role == kAXStaticTextRole as String || role == kAXButtonRole as String || role == kAXTextFieldRole as String) {
-                    if let pair = parseTimePair(trimmed) {
-                        currentSeconds = pair.current
-                        totalSeconds = pair.total
-                    } else if let singleTime = parseSingleTime(trimmed) {
-                        if currentSeconds == nil {
-                            currentSeconds = singleTime
-                        } else if totalSeconds == nil && singleTime >= (currentSeconds ?? 0) {
-                            totalSeconds = singleTime
-                        }
-                    } else if trimmed.count >= 1 && trimmed.count <= 120 && !isNoiseLabel(trimmed) {
-                        let pos = elementPosition(element)
-                        candidateTexts.append((trimmed, pos.y, pos.x))
-                    }
-                }
-
-                if depth < 9, let children = copyAttribute(element, kAXChildrenAttribute) as? [AXUIElement] {
-                    for child in children {
-                        queue.append((child, depth + 1))
-                    }
-                }
-            }
-
-            if currentSeconds != nil || foundPauseButton {
-                break
-            }
+        if let focusedWin = copyAXElement(appElement, kAXFocusedWindowAttribute) {
+            candidateWindows.append(focusedWin)
         }
-
-        // 优先从最底部（y 最大，macOS AX 坐标系原点在左上角）的播放栏文本里提取歌名与歌手
-        let bottomTexts = candidateTexts.sorted { lhs, rhs in
-            if abs(lhs.y - rhs.y) > 25 {
-                return lhs.y > rhs.y
-            }
-            return lhs.x < rhs.x
+        if let wins = copyAttribute(appElement, kAXWindowsAttribute) as? [AXUIElement] {
+            candidateWindows.append(contentsOf: wins)
         }
 
         var trackName = ""
         var artistName = ""
+        var isPlayingFromBar: Bool?
 
-        // 形态 A: "歌名 - 歌手" 合在一起
-        if let combined = bottomTexts.prefix(12).first(where: { $0.text.contains(" - ") }) {
-            let parts = combined.text.components(separatedBy: " - ")
-            trackName = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            if parts.count >= 2 {
-                artistName = parts.dropFirst().joined(separator: " - ").trimmingCharacters(in: .whitespacesAndNewlines)
+        for window in candidateWindows {
+            guard let topChildren = copyAttribute(window, kAXChildrenAttribute) as? [AXUIElement] else {
+                continue
             }
-        } else if let first = bottomTexts.first {
-            // 形态 B: 歌名和歌手分为相邻的两个 StaticText
-            trackName = first.text
-            if bottomTexts.count >= 2 {
-                let second = bottomTexts[1]
-                if abs(second.y - first.y) < 40 {
-                    artistName = second.text
+            for child in topChildren {
+                let desc = (copyAttribute(child, kAXDescriptionAttribute) as? String) ?? ""
+                if desc == "播放控制栏" || desc.contains("播放控制") {
+                    if let barItems = copyAttribute(child, kAXChildrenAttribute) as? [AXUIElement] {
+                        for item in barItems {
+                            let itemDesc = (copyAttribute(item, kAXDescriptionAttribute) as? String) ?? ""
+                            if itemDesc.hasPrefix("歌曲名：") || itemDesc.hasPrefix("歌曲名:") {
+                                let parsed = parseSongAndArtist(itemDesc)
+                                trackName = parsed.title
+                                artistName = parsed.artist
+                            } else if itemDesc == "暂停" || itemDesc.lowercased() == "pause" {
+                                isPlayingFromBar = true
+                            } else if itemDesc == "播放" || itemDesc.lowercased() == "play" {
+                                isPlayingFromBar = false
+                            }
+                        }
+                    }
+                    break
                 }
             }
+            if !trackName.isEmpty { break }
         }
 
-        guard !trackName.isEmpty else { return nil }
+        // 2. 兜底从顶部菜单栏 "播放控制" 确认播放/暂停状态
+        let isPlaying = isPlayingFromBar ?? checkMenuBarIsPlaying(appElement) ?? false
 
-        let pos = currentSeconds ?? 0.0
-        let dur = totalSeconds ?? 0.0
         let now = Date()
-        let key = "\(artistName)-\(trackName)"
-
-        if key != lastTrackKey || abs(pos - lastObservedPosition) > 0.05 {
-            lastTrackKey = key
-            lastObservedPosition = pos
-            lastPositionChangeDate = now
+        guard !trackName.isEmpty else {
+            pauseTimer(at: now)
+            return nil
         }
 
-        // 判定是否在播放：找到“暂停”按钮，或进度在最近 3 秒内有推进
-        let isAdvancing = now.timeIntervalSince(lastPositionChangeDate) < 3.0 && pos > 0
-        let isPlaying = foundPauseButton || (!foundPlayButton && isAdvancing)
+        let newKey = "\(artistName)-\(trackName)"
+        if newKey != trackedKey {
+            // 检测到切歌：重置本地进度计时
+            trackedKey = newKey
+            accumulatedPosition = 0.0
+            playStartDate = isPlaying ? now : nil
+            wasPlaying = isPlaying
+        } else if isPlaying && !wasPlaying {
+            // 从暂停恢复播放
+            playStartDate = now
+            wasPlaying = true
+        } else if !isPlaying && wasPlaying {
+            // 从播放变为暂停
+            pauseTimer(at: now)
+        }
 
-        guard isPlaying else { return nil }
+        guard isPlaying else {
+            return nil
+        }
+
+        let currentPos: Double
+        if let start = playStartDate {
+            currentPos = accumulatedPosition + max(0, now.timeIntervalSince(start))
+        } else {
+            currentPos = accumulatedPosition
+        }
 
         return PlaybackSnapshot(
             isPlaying: true,
             trackName: trackName,
             artistName: artistName,
-            position: pos,
-            duration: dur,
+            position: currentPos,
+            duration: 0,
             syncDate: now,
             needsAccessibilityForQQMusic: false
         )
+    }
+
+    private func pauseTimer(at now: Date) {
+        if let start = playStartDate {
+            accumulatedPosition += max(0, now.timeIntervalSince(start))
+        }
+        playStartDate = nil
+        wasPlaying = false
+    }
+
+    /// 解析 "歌曲名：越来越不懂 - 歌手名：蔡健雅"
+    private func parseSongAndArtist(_ raw: String) -> (title: String, artist: String) {
+        var text = raw
+        if text.hasPrefix("歌曲名：") {
+            text.removeFirst("歌曲名：".count)
+        } else if text.hasPrefix("歌曲名:") {
+            text.removeFirst("歌曲名:".count)
+        }
+
+        if let range = text.range(of: " - 歌手名：") ?? text.range(of: " - 歌手名:") {
+            let title = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let artist = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (title, artist)
+        }
+
+        if let range = text.range(of: " - ") {
+            let title = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let artist = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (title, artist)
+        }
+
+        return (text.trimmingCharacters(in: .whitespacesAndNewlines), "")
+    }
+
+    private func checkMenuBarIsPlaying(_ appElement: AXUIElement) -> Bool? {
+        guard let menuBar = copyAXElement(appElement, kAXMenuBarAttribute),
+              let menuItems = copyAttribute(menuBar, kAXChildrenAttribute) as? [AXUIElement] else {
+            return nil
+        }
+        for item in menuItems {
+            let title = (copyAttribute(item, kAXTitleAttribute) as? String) ?? ""
+            if title == "播放控制" || title == "控制" || title.lowercased() == "playback" {
+                if let subMenus = copyAttribute(item, kAXChildrenAttribute) as? [AXUIElement],
+                   let firstMenu = subMenus.first,
+                   let subItems = copyAttribute(firstMenu, kAXChildrenAttribute) as? [AXUIElement] {
+                    for sub in subItems {
+                        let subTitle = (copyAttribute(sub, kAXTitleAttribute) as? String) ?? ""
+                        if subTitle == "暂停" || subTitle.lowercased() == "pause" {
+                            return true
+                        }
+                        if subTitle == "播放" || subTitle.lowercased() == "play" {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     private func copyAttribute(_ element: AXUIElement, _ attribute: String) -> AnyObject? {
@@ -248,43 +276,11 @@ nonisolated final class QQMusicAccessibilityReader: @unchecked Sendable {
         return result == .success ? value : nil
     }
 
-    private func elementPosition(_ element: AXUIElement) -> CGPoint {
-        guard let axVal = copyAttribute(element, kAXPositionAttribute),
-              CFGetTypeID(axVal) == AXValueGetTypeID() else {
-            return .zero
-        }
-        var point = CGPoint.zero
-        AXValueGetValue(axVal as! AXValue, .cgPoint, &point)
-        return point
-    }
-
-    private func parseTimePair(_ text: String) -> (current: Double, total: Double)? {
-        let parts = text.components(separatedBy: "/")
-        guard parts.count == 2,
-              let cur = parseSingleTime(parts[0].trimmingCharacters(in: .whitespaces)),
-              let tot = parseSingleTime(parts[1].trimmingCharacters(in: .whitespaces)) else {
+    private func copyAXElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+        guard let obj = copyAttribute(element, attribute),
+              CFGetTypeID(obj) == AXUIElementGetTypeID() else {
             return nil
         }
-        return (cur, tot)
-    }
-
-    private func parseSingleTime(_ text: String) -> Double? {
-        let pattern = #"^(\d{1,2}):(\d{2})$"#
-        guard text.range(of: pattern, options: .regularExpression) != nil else { return nil }
-        let comps = text.components(separatedBy: ":")
-        guard comps.count == 2, let m = Double(comps[0]), let s = Double(comps[1]), s < 60 else {
-            return nil
-        }
-        return m * 60.0 + s
-    }
-
-    private func isNoiseLabel(_ text: String) -> Bool {
-        let exactNoise: Set<String> = [
-            "标准", "HQ", "SQ", "Hi-Res", "臻品母带", "臻品全景声", "杜比全景声",
-            "音效", "词", "播放列表", "顺序播放", "单曲循环", "随机播放", "心动模式",
-            "下载", "评论", "更多", "我喜欢", "上一首", "下一首", "播放", "暂停",
-            "搜索", "推荐", "乐馆", "视频", "雷达", "本地和下载", "最近播放"
-        ]
-        return exactNoise.contains(text)
+        return (obj as! AXUIElement)
     }
 }

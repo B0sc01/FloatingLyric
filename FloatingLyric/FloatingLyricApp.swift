@@ -97,7 +97,22 @@ struct FloatingLyricApp: App {
 
             Divider()
 
+            Button("重新启动应用") {
+                relaunchApp()
+            }
+
             Button("退出应用") {
+                NSApplication.shared.terminate(nil)
+            }
+        }
+    }
+
+    private func relaunchApp() {
+        let bundleURL = Bundle.main.bundleURL
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
+            DispatchQueue.main.async {
                 NSApplication.shared.terminate(nil)
             }
         }
