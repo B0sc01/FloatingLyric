@@ -152,9 +152,9 @@ nonisolated final class QQMusicAccessibilityReader: @unchecked Sendable {
                                 let parsed = parseSongAndArtist(itemDesc)
                                 trackName = parsed.title
                                 artistName = parsed.artist
-                            } else if itemDesc == "暂停" || itemDesc.lowercased() == "pause" {
+                            } else if itemDesc.contains("暂停") || itemDesc.lowercased().contains("pause") {
                                 isPlayingFromBar = true
-                            } else if itemDesc == "播放" || itemDesc.lowercased() == "play" {
+                            } else if itemDesc == "播放" || itemDesc == "开始播放" || itemDesc.lowercased() == "play" {
                                 isPlayingFromBar = false
                             }
                         }
