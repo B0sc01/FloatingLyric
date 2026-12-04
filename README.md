@@ -13,10 +13,13 @@
 
 ## 支持的播放器
 
-- **Apple Music**（推荐）
-- **Spotify**
-- **QQ 音乐**
-- **网易云音乐**（受新版客户端 AppleScript 限制，部分版本可能无法获取进度）
+- **Apple Music**（开箱即用，推荐）
+- **Spotify**（开箱即用）
+- **QQ 音乐**（macOS 13.0–15.3 开箱即用；macOS 15.4+ 需授予一次「辅助功能」权限，见下方说明）
+- **网易云音乐**（macOS 13.0–15.3 可通过系统正在播放自动支持；macOS 15.4+ 因系统权限限制暂不支持）
+
+> **QQ 音乐使用说明（macOS 15.4 及以上系统）**：
+> 由于 QQ 音乐 Mac 版不提供 AppleScript 接口，且 macOS 15.4+ 收紧了系统媒体读取权限，首次配合 QQ 音乐使用时，请点击顶部菜单栏中的 **「授权辅助功能以支持 QQ 音乐...」**（或在 `系统设置 → 隐私与安全性 → 辅助功能` 中勾选 `FloatingLyric`）。授权一次后长期生效；使用时请保持 QQ 音乐主窗口处于打开状态（可放在后台或其它桌面，不要点红点关闭主窗口）。
 
 ## 系统要求
 
@@ -60,6 +63,7 @@ FloatingLyric/
 ├── ContentView.swift           # 悬浮歌词视图与弹簧滚动动画
 ├── SettingsView.swift          # 独立偏好设置窗口与外观/同步配置
 ├── MusicManager.swift          # 后台播放器轮询、本地插值、LRC 解析与缓存
+├── QQMusicAdapter.swift        # MediaRemote 通用读取与 QQ 音乐辅助功能适配
 └── LyricsService.swift         # LRCLIB + 网易云 + 酷狗三源歌词检索引擎
 ```
 

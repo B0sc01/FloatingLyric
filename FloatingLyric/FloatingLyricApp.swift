@@ -36,6 +36,11 @@ struct FloatingLyricApp: App {
                 Divider()
             } else {
                 Text("未在播放")
+                if musicManager.needsAccessibilityForQQMusic {
+                    Button("授权辅助功能以支持 QQ 音乐...") {
+                        QQMusicAccessibilityReader.requestAccessibilityPermission()
+                    }
+                }
                 Divider()
             }
 

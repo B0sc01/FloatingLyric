@@ -15,28 +15,19 @@ struct LyricLine: Identifiable, Codable {
     }
 }
 
-/// 在独立后台串行队列上执行 AppleScript，显式 nonisolated 避免受默认 MainActor 隔离影响
+/// 在独立后台串行队列上执行播放器检测（AppleScript -> MediaRemote -> QQ音乐辅助功能）
 nonisolated private final class PlayerScriptRunner: @unchecked Sendable {
-    private let supportedPlayers = [
+    private let appleScriptPlayers = [
         "com.apple.Music",              // Apple Music
-        "com.spotify.client",           // Spotify
-        "com.tencent.QQMusic",          // QQ音乐
-        "com.netease.163music"          // 网易云音乐 (注: 较新版本可能已移除 AppleScript 支持)
+        "com.spotify.client"            // Spotify
     ]
 
     private let queue = DispatchQueue(label: "com.floatinglyric.applescript", qos: .utility)
     private var compiledScripts: [String: NSAppleScript] = [:]
+    private let mediaRemoteReader = MediaRemoteReader()
+    private let qqMusicReader = QQMusicAccessibilityReader()
 
-    struct Snapshot: Sendable {
-        let isPlaying: Bool
-        let trackName: String
-        let artistName: String
-        let position: Double
-        let duration: Double
-        let syncDate: Date
-    }
-
-    func fetchSnapshot(completion: @escaping @Sendable (Snapshot) -> Void) {
+    func fetchSnapshot(completion: @escaping @Sendable (PlaybackSnapshot) -> Void) {
         queue.async { [weak self] in
             guard let self = self else { return }
             let snapshot = self.pollPlayersSync()
@@ -78,10 +69,12 @@ nonisolated private final class PlayerScriptRunner: @unchecked Sendable {
         return script
     }
 
-    private func pollPlayersSync() -> Snapshot {
-        let runningBundles = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
+    private func pollPlayersSync() -> PlaybackSnapshot {
+        let runningApps = NSWorkspace.shared.runningApplications
+        let runningBundles = Set(runningApps.compactMap { $0.bundleIdentifier })
 
-        for bundleId in supportedPlayers {
+        // 1. 优先使用 AppleScript（Apple Music / Spotify，精准且免辅助功能权限）
+        for bundleId in appleScriptPlayers {
             guard runningBundles.contains(bundleId),
                   let scriptObject = scriptForPlayer(bundleId) else { continue }
 
@@ -101,26 +94,40 @@ nonisolated private final class PlayerScriptRunner: @unchecked Sendable {
                         newDuration /= 1000.0
                     }
 
-                    return Snapshot(
+                    return PlaybackSnapshot(
                         isPlaying: true,
                         trackName: newTrackName,
                         artistName: newArtistName,
                         position: newTime,
                         duration: newDuration,
-                        syncDate: Date()
+                        syncDate: Date(),
+                        needsAccessibilityForQQMusic: false
                     )
                 }
             }
         }
 
-        return Snapshot(
-            isPlaying: false,
-            trackName: "",
-            artistName: "",
-            position: 0,
-            duration: 0,
-            syncDate: Date()
-        )
+        // 2. 尝试系统 MediaRemote（macOS 13.0 ~ 15.3 上可免权限支持 QQ音乐 / 网易云等所有播放器）
+        if let mrSnapshot = mediaRemoteReader.fetchSnapshotSync() {
+            return mrSnapshot
+        }
+
+        // 3. macOS 15.4+ 适配 QQ 音乐（通过系统辅助功能读取播放栏）
+        if let qqApp = runningApps.first(where: {
+            guard let id = $0.bundleIdentifier else { return false }
+            return QQMusicAccessibilityReader.bundleIdentifiers.contains(id)
+        }) {
+            if QQMusicAccessibilityReader.isAccessibilityTrusted() {
+                if let qqSnapshot = qqMusicReader.fetchSnapshotSync(pid: qqApp.processIdentifier) {
+                    return qqSnapshot
+                }
+                return .stopped(needsAccessibilityForQQMusic: false)
+            } else {
+                return .stopped(needsAccessibilityForQQMusic: true)
+            }
+        }
+
+        return .stopped(needsAccessibilityForQQMusic: false)
     }
 }
 
@@ -135,6 +142,7 @@ final class MusicManager: ObservableObject {
     @Published var currentLyricText: String = "正在搜索歌词..."
     @Published var nextLyricText: String = ""
     @Published var currentLyricSource: String = ""
+    @Published var needsAccessibilityForQQMusic: Bool = false
 
     private let scriptRunner = PlayerScriptRunner()
 
@@ -214,6 +222,9 @@ final class MusicManager: ObservableObject {
         scriptRunner.fetchSnapshot { [weak self] snapshot in
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                if self.needsAccessibilityForQQMusic != snapshot.needsAccessibilityForQQMusic {
+                    self.needsAccessibilityForQQMusic = snapshot.needsAccessibilityForQQMusic
+                }
                 if snapshot.isPlaying {
                     self.applyPlaybackState(
                         trackName: snapshot.trackName,
