@@ -1,14 +1,132 @@
 import Foundation
 import Combine
 import AppKit
+import CryptoKit
 
-struct LyricLine: Identifiable {
-    let id = UUID()
+struct LyricLine: Identifiable, Codable {
+    let id: UUID
     let time: Double
     let words: String
+
+    init(id: UUID = UUID(), time: Double, words: String) {
+        self.id = id
+        self.time = time
+        self.words = words
+    }
 }
 
-class MusicManager: ObservableObject {
+/// 在独立后台串行队列上执行 AppleScript，显式 nonisolated 避免受默认 MainActor 隔离影响
+nonisolated private final class PlayerScriptRunner: @unchecked Sendable {
+    private let supportedPlayers = [
+        "com.apple.Music",              // Apple Music
+        "com.spotify.client",           // Spotify
+        "com.tencent.QQMusic",          // QQ音乐
+        "com.netease.163music"          // 网易云音乐 (注: 较新版本可能已移除 AppleScript 支持)
+    ]
+
+    private let queue = DispatchQueue(label: "com.floatinglyric.applescript", qos: .utility)
+    private var compiledScripts: [String: NSAppleScript] = [:]
+
+    struct Snapshot: Sendable {
+        let isPlaying: Bool
+        let trackName: String
+        let artistName: String
+        let position: Double
+        let duration: Double
+        let syncDate: Date
+    }
+
+    func fetchSnapshot(completion: @escaping @Sendable (Snapshot) -> Void) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let snapshot = self.pollPlayersSync()
+            completion(snapshot)
+        }
+    }
+
+    private func scriptForPlayer(_ bundleId: String) -> NSAppleScript? {
+        if let cached = compiledScripts[bundleId] {
+            return cached
+        }
+        let scriptString = """
+        try
+            tell application id "\(bundleId)"
+                if player state is playing then
+                    set tName to name of current track
+                    set aName to artist of current track
+
+                    set pTime to 0
+                    try
+                        set pTime to player position
+                    end try
+
+                    set tDur to 0
+                    try
+                        set tDur to duration of current track
+                    end try
+
+                    return "PLAYING|||" & tName & "|||" & aName & "|||" & pTime & "|||" & tDur
+                end if
+            end tell
+        end try
+        return "STOPPED"
+        """
+        guard let script = NSAppleScript(source: scriptString) else { return nil }
+        var compileError: NSDictionary?
+        script.compileAndReturnError(&compileError)
+        compiledScripts[bundleId] = script
+        return script
+    }
+
+    private func pollPlayersSync() -> Snapshot {
+        let runningBundles = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
+
+        for bundleId in supportedPlayers {
+            guard runningBundles.contains(bundleId),
+                  let scriptObject = scriptForPlayer(bundleId) else { continue }
+
+            var error: NSDictionary?
+            let output = scriptObject.executeAndReturnError(&error)
+
+            if let resultString = output.stringValue, resultString.hasPrefix("PLAYING|||") {
+                let parts = resultString.components(separatedBy: "|||")
+                if parts.count == 5 {
+                    let newTrackName = parts[1]
+                    let newArtistName = parts[2]
+                    let newTime = Double(parts[3].replacingOccurrences(of: ",", with: ".")) ?? 0.0
+                    var newDuration = Double(parts[4].replacingOccurrences(of: ",", with: ".")) ?? 0.0
+
+                    // 兼容 Spotify 返回毫秒时长的问题
+                    if bundleId == "com.spotify.client" && newDuration > 10000 {
+                        newDuration /= 1000.0
+                    }
+
+                    return Snapshot(
+                        isPlaying: true,
+                        trackName: newTrackName,
+                        artistName: newArtistName,
+                        position: newTime,
+                        duration: newDuration,
+                        syncDate: Date()
+                    )
+                }
+            }
+        }
+
+        return Snapshot(
+            isPlaying: false,
+            trackName: "",
+            artistName: "",
+            position: 0,
+            duration: 0,
+            syncDate: Date()
+        )
+    }
+}
+
+final class MusicManager: ObservableObject {
+    static let shared = MusicManager()
+
     @Published var trackName: String = "等待播放..."
     @Published var isPlaying: Bool = false
     @Published var artistName: String = ""
@@ -16,210 +134,315 @@ class MusicManager: ObservableObject {
     @Published var lyrics: [LyricLine] = []
     @Published var currentLyricText: String = "正在搜索歌词..."
     @Published var nextLyricText: String = ""
+    @Published var currentLyricSource: String = ""
 
-    var timer: Timer?
+    private let scriptRunner = PlayerScriptRunner()
+
+    private var calibrationTimer: Timer?
+    private var displayTimer: Timer?
+    private var activeLyricTask: Task<Void, Never>?
+
+    // 本地时间插值锚点，减少跨进程 IPC 频率
+    private var anchorPosition: Double = 0.0
+    private var anchorDate: Date = Date()
+    private var currentDuration: Double = 0.0
+    private var currentTrackKey: String = ""
+
+    // 内存缓存（带容量上限）+ 磁盘缓存
     private var lyricsCache: [String: [LyricLine]] = [:]
+    private var cacheOrder: [String] = []
+    private let maxMemoryCacheCount = 100
+
+    private lazy var diskCacheDirectory: URL? = {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = caches.appendingPathComponent("FloatingLyric/LyricsCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
 
     init() {
-        startPolling()
+        setupDistributedNotifications()
+        startTimers()
+        triggerImmediateSync()
     }
 
-    func startPolling() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
-            self.fetchMusicInfo()
+    deinit {
+        calibrationTimer?.invalidate()
+        displayTimer?.invalidate()
+        activeLyricTask?.cancel()
+        DistributedNotificationCenter.default().removeObserver(self)
+    }
+
+    // MARK: - 定时校准 + 事件监听 + 本地插值
+
+    private func setupDistributedNotifications() {
+        let center = DistributedNotificationCenter.default()
+        let notificationNames = [
+            "com.apple.Music.playerInfo",
+            "com.spotify.client.PlaybackStateChanged"
+        ]
+        for name in notificationNames {
+            center.addObserver(
+                self,
+                selector: #selector(handlePlayerNotification),
+                name: Notification.Name(name),
+                object: nil
+            )
         }
     }
 
-    func fetchMusicInfo() {
-        // 使用 Bundle ID 锁定播放器
-        let supportedPlayers = [
-            "com.apple.Music",              // Apple Music
-            "com.netease.163music",         // 网易云音乐 (注: 较新版本可能已阉割 AppleScript 支持)
-            "com.tencent.QQMusic",          // QQ音乐
-            "com.spotify.client"            // Spotify
-        ]
-        
-        var isAnyPlayerRunningAndPlaying = false
-        let runningBundles = NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier }
-        
-        for bundleId in supportedPlayers {
-            if !runningBundles.contains(bundleId) { continue }
-            
-            let scriptString = """
-            try
-                tell application id "\(bundleId)"
-                    if player state is playing then
-                        set tName to name of current track
-                        set aName to artist of current track
-                        
-                        set pTime to 0
-                        try
-                            set pTime to player position
-                        end try
-                        
-                        set tDur to 0
-                        try
-                            set tDur to duration of current track
-                        end try
-                        
-                        return "PLAYING|||" & tName & "|||" & aName & "|||" & pTime & "|||" & tDur
-                    end if
-                end tell
-            end try
-            return "STOPPED"
-            """
-            
-            var error: NSDictionary?
-            if let scriptObject = NSAppleScript(source: scriptString) {
-                let output = scriptObject.executeAndReturnError(&error)
-                
-                if let resultString = output.stringValue, resultString.hasPrefix("PLAYING") {
-                    isAnyPlayerRunningAndPlaying = true
-                    let parts = resultString.components(separatedBy: "|||")
-                    
-                    if parts.count == 5 {
-                        let newTrackName = parts[1]
-                        let newArtistName = parts[2]
-                        let newTime = Double(parts[3]) ?? 0.0
-                        var newDuration = Double(parts[4]) ?? 0.0
-                        
-                        // 兼容 Spotify 的毫秒问题
-                        if bundleId == "com.spotify.client" && newDuration > 10000 {
-                            newDuration /= 1000
-                        }
-                        
-                        DispatchQueue.main.async {
-                            self.isPlaying = true
-                            
-                            if self.trackName != newTrackName {
-                                self.lyrics = []
-                                self.currentLyricText = "正在搜索歌词..."
-                                self.nextLyricText = ""
-                                self.fetchLyrics(title: newTrackName, artist: newArtistName, duration: newDuration)
-                            }
-                            
-                            self.trackName = newTrackName
-                            self.artistName = newArtistName
-                            self.currentTime = newTime
-                            
-                            let userOffset = UserDefaults.standard.double(forKey: "lyricOffset")
-                            let targetTime = self.currentTime + (userOffset == 0.0 ? 0.4 : userOffset)
-                            
-                            if let currentIndex = self.lyrics.lastIndex(where: { $0.time <= targetTime }) {
-                                self.currentLyricText = self.lyrics[currentIndex].words
-                                if currentIndex + 1 < self.lyrics.count {
-                                    self.nextLyricText = self.lyrics[currentIndex + 1].words
-                                } else {
-                                    self.nextLyricText = ""
-                                }
-                            }
-                        }
-                    }
-                    break // 找到正在播放的软件，跳出循环
+    @objc private func handlePlayerNotification() {
+        // 播放器状态变化时立即触发一次后台校准
+        triggerImmediateSync()
+    }
+
+    private func startTimers() {
+        // 1. 每 1.5 秒跨进程校准一次真实进度，大幅降低 CPU 占用
+        calibrationTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.triggerImmediateSync()
+        }
+
+        // 2. 每 0.1 秒在主线程做轻量级本地时间插值，保证歌词切换顺滑
+        displayTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            self?.tickDisplayTime()
+        }
+    }
+
+    func triggerImmediateSync() {
+        scriptRunner.fetchSnapshot { [weak self] snapshot in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if snapshot.isPlaying {
+                    self.applyPlaybackState(
+                        trackName: snapshot.trackName,
+                        artistName: snapshot.artistName,
+                        position: snapshot.position,
+                        duration: snapshot.duration,
+                        syncDate: snapshot.syncDate
+                    )
+                } else if self.isPlaying {
+                    self.isPlaying = false
                 }
             }
         }
-        
-        if !isAnyPlayerRunningAndPlaying {
-            DispatchQueue.main.async { self.isPlaying = false }
-        }
-    } // 👇 之前这里漏掉了一个结束的大括号，已经补上！
+    }
 
-    func fetchLyrics(title: String, artist: String, duration: Double) {
-        let cacheKey = "\(artist)-\(title)"
-        if let cachedLyrics = lyricsCache[cacheKey] {
-            self.lyrics = cachedLyrics
+    private func tickDisplayTime() {
+        guard isPlaying else { return }
+        let elapsed = Date().timeIntervalSince(anchorDate)
+        currentTime = max(0.0, anchorPosition + elapsed)
+        updateDisplayedLyric()
+    }
+
+    private func applyPlaybackState(
+        trackName newTrackName: String,
+        artistName newArtistName: String,
+        position newTime: Double,
+        duration newDuration: Double,
+        syncDate: Date
+    ) {
+        self.isPlaying = true
+        self.anchorPosition = newTime
+        self.anchorDate = syncDate
+        self.currentTime = newTime
+        self.currentDuration = newDuration
+
+        let newTrackKey = "\(newArtistName)-\(newTrackName)"
+        if self.currentTrackKey != newTrackKey {
+            self.currentTrackKey = newTrackKey
+            self.trackName = newTrackName
+            self.artistName = newArtistName
+            self.lyrics = []
+            self.currentLyricSource = ""
+            self.currentLyricText = "正在搜索歌词..."
+            self.nextLyricText = ""
+            self.fetchLyrics(title: newTrackName, artist: newArtistName, duration: newDuration, trackKey: newTrackKey)
+        } else {
+            self.trackName = newTrackName
+            self.artistName = newArtistName
+        }
+
+        self.updateDisplayedLyric()
+    }
+
+    private func updateDisplayedLyric() {
+        guard !lyrics.isEmpty else { return }
+
+        // 修复：当用户手动把偏移量调到 0.0 时不再错误回退到 0.4
+        let userOffset = UserDefaults.standard.object(forKey: "lyricOffset") as? Double ?? 0.4
+        let targetTime = currentTime + userOffset
+
+        if let currentIndex = lyrics.lastIndex(where: { $0.time <= targetTime }) {
+            let newCurrent = lyrics[currentIndex].words
+            let newNext = (currentIndex + 1 < lyrics.count) ? lyrics[currentIndex + 1].words : ""
+            if currentLyricText != newCurrent {
+                currentLyricText = newCurrent
+            }
+            if nextLyricText != newNext {
+                nextLyricText = newNext
+            }
+        } else {
+            // 前奏阶段（尚未到达第一句歌词时间戳）：展示歌名与第一句预告
+            let introText = artistName.isEmpty ? "♪ \(trackName)" : "♪ \(trackName) - \(artistName)"
+            let firstLine = lyrics.first?.words ?? ""
+            if currentLyricText != introText {
+                currentLyricText = introText
+            }
+            if nextLyricText != firstLine {
+                nextLyricText = firstLine
+            }
+        }
+    }
+
+    // MARK: - 歌词搜索与缓存
+
+    func retryFetchLyrics() {
+        guard !currentTrackKey.isEmpty, trackName != "等待播放..." else { return }
+        removeCache(for: currentTrackKey)
+        lyrics = []
+        currentLyricSource = ""
+        currentLyricText = "正在重新搜索歌词..."
+        nextLyricText = ""
+        fetchLyrics(title: trackName, artist: artistName, duration: currentDuration, trackKey: currentTrackKey)
+    }
+
+    private func fetchLyrics(title: String, artist: String, duration: Double, trackKey: String) {
+        activeLyricTask?.cancel()
+        activeLyricTask = nil
+
+        if let cached = loadCache(for: trackKey) {
+            self.currentLyricSource = "本地缓存"
+            self.lyrics = cached
+            self.updateDisplayedLyric()
             return
         }
-        
-        let cleanTitle = cleanString(title)
-        let cleanArtist = cleanString(artist)
-        let durationInt = Int(duration)
-        
-        let getUrlString = "https://lrclib.net/api/get?artist_name=\(cleanArtist)&track_name=\(cleanTitle)&duration=\(durationInt)"
-        
-        guard let encodedGetUrl = getUrlString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let getUrl = URL(string: encodedGetUrl) else { return }
 
-        URLSession.shared.dataTask(with: getUrl) { data, response, error in
-            if let data = data,
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let lrcText = json["syncedLyrics"] as? String {
-                DispatchQueue.main.async {
-                    self.parseLRC(lrcText, cacheKey: cacheKey)
-                }
-            } else {
-                self.fallbackSearchLyrics(title: cleanTitle, artist: cleanArtist, cacheKey: cacheKey)
-            }
-        }.resume()
-    }
-    
-    func fallbackSearchLyrics(title: String, artist: String, cacheKey: String) {
-        let query = "\(artist) \(title)"
-        let searchUrlString = "https://lrclib.net/api/search?q=\(query)"
-        
-        guard let encodedSearchUrl = searchUrlString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let searchUrl = URL(string: encodedSearchUrl) else { return }
-              
-        URLSession.shared.dataTask(with: searchUrl) { data, _, _ in
-            if let data = data,
-               let jsonArray = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                
-                for item in jsonArray {
-                    if let lrcText = item["syncedLyrics"] as? String, !lrcText.isEmpty {
-                        DispatchQueue.main.async {
-                            self.parseLRC(lrcText, cacheKey: cacheKey)
-                        }
-                        return
-                    }
-                }
-            }
-            
-            DispatchQueue.main.async {
-                self.currentLyricText = "暂无滚动歌词"
-                self.nextLyricText = ""
-            }
-        }.resume()
-    }
+        activeLyricTask = Task { [weak self] in
+            let result = await LyricsService.shared.fetchSyncedLyrics(
+                title: title,
+                artist: artist,
+                duration: duration
+            )
 
-    // 瘦身后的文本清洗器
-    func cleanString(_ str: String) -> String {
-        var cleaned = str
-        let stopWords = [" - ", " (feat.", " (with", " & ", ","]
-        for word in stopWords {
-            if let range = cleaned.range(of: word) {
-                cleaned = String(cleaned[..<range.lowerBound])
+            guard !Task.isCancelled else { return }
+
+            await MainActor.run {
+                guard let self = self, self.currentTrackKey == trackKey else { return }
+                if let result = result {
+                    self.currentLyricSource = result.source
+                    self.parseLRC(result.lrc, cacheKey: trackKey)
+                } else {
+                    self.currentLyricSource = ""
+                    self.currentLyricText = "暂无滚动歌词"
+                    self.nextLyricText = ""
+                }
             }
         }
-        return cleaned.trimmingCharacters(in: .whitespaces)
     }
+
+    // MARK: - LRC 解析（支持多时间戳 & 同时间戳双语合并）
 
     func parseLRC(_ lrc: String, cacheKey: String) {
-        var tempLyrics: [LyricLine] = []
+        var rawEntries: [(time: Double, words: String)] = []
         let lines = lrc.components(separatedBy: .newlines)
-        
+
+        // 匹配 [mm:ss], [mm:ss.xx], [mm:ss.xxx]
+        let pattern = #"\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]"#
+        let regex = try? NSRegularExpression(pattern: pattern)
+
         for line in lines {
-            let parts = line.components(separatedBy: "]")
-            if parts.count >= 2 {
-                let timeStr = parts[0].replacingOccurrences(of: "[", with: "")
-                let words = parts[1].trimmingCharacters(in: .whitespaces)
-                if words.isEmpty { continue }
-                
-                let timeParts = timeStr.components(separatedBy: ":")
-                if timeParts.count == 2, let min = Double(timeParts[0]), let sec = Double(timeParts[1]) {
-                    tempLyrics.append(LyricLine(time: min * 60 + sec, words: words))
+            let nsLine = line as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+            guard let matches = regex?.matches(in: line, range: fullRange), !matches.isEmpty else {
+                continue
+            }
+
+            // 歌词正文位于最后一个时间戳之后
+            guard let lastMatch = matches.last else { continue }
+            let textStart = lastMatch.range.location + lastMatch.range.length
+            let words = nsLine.substring(from: textStart).trimmingCharacters(in: .whitespacesAndNewlines)
+            if words.isEmpty { continue }
+
+            for match in matches {
+                let minStr = nsLine.substring(with: match.range(at: 1))
+                let secStr = nsLine.substring(with: match.range(at: 2)).replacingOccurrences(of: ":", with: ".")
+                if let min = Double(minStr), let sec = Double(secStr) {
+                    rawEntries.append((time: min * 60.0 + sec, words: words))
                 }
             }
         }
-        
-        let sortedLyrics = tempLyrics.sorted(by: { $0.time < $1.time })
-        
-        if !sortedLyrics.isEmpty {
-            self.lyricsCache[cacheKey] = sortedLyrics
-            self.lyrics = sortedLyrics
+
+        rawEntries.sort { $0.time < $1.time }
+
+        // 合并相同时间戳的双语行（原文 + 翻译）
+        var mergedLyrics: [LyricLine] = []
+        for entry in rawEntries {
+            if let last = mergedLyrics.last, abs(last.time - entry.time) < 0.05 {
+                let combinedWords = "\(last.words)\n\(entry.words)"
+                mergedLyrics[mergedLyrics.count - 1] = LyricLine(time: last.time, words: combinedWords)
+            } else {
+                mergedLyrics.append(LyricLine(time: entry.time, words: entry.words))
+            }
+        }
+
+        if !mergedLyrics.isEmpty {
+            saveCache(mergedLyrics, for: cacheKey)
+            self.lyrics = mergedLyrics
+            self.updateDisplayedLyric()
         } else {
             self.currentLyricText = "暂无滚动歌词"
             self.nextLyricText = ""
+        }
+    }
+
+    // MARK: - 内存 + 磁盘缓存
+
+    private func cacheFileURL(for key: String) -> URL? {
+        guard let dir = diskCacheDirectory else { return nil }
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let filename = digest.map { String(format: "%02x", $0) }.joined()
+        return dir.appendingPathComponent("\(filename).json")
+    }
+
+    private func loadCache(for key: String) -> [LyricLine]? {
+        if let mem = lyricsCache[key] {
+            return mem
+        }
+        guard let fileURL = cacheFileURL(for: key),
+              let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([LyricLine].self, from: data),
+              !decoded.isEmpty else {
+            return nil
+        }
+        storeInMemoryCache(decoded, for: key)
+        return decoded
+    }
+
+    private func saveCache(_ lines: [LyricLine], for key: String) {
+        storeInMemoryCache(lines, for: key)
+        if let fileURL = cacheFileURL(for: key),
+           let data = try? JSONEncoder().encode(lines) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    private func removeCache(for key: String) {
+        lyricsCache.removeValue(forKey: key)
+        cacheOrder.removeAll { $0 == key }
+        if let fileURL = cacheFileURL(for: key) {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+
+    private func storeInMemoryCache(_ lines: [LyricLine], for key: String) {
+        lyricsCache[key] = lines
+        cacheOrder.removeAll { $0 == key }
+        cacheOrder.append(key)
+        if cacheOrder.count > maxMemoryCacheCount, let oldest = cacheOrder.first {
+            cacheOrder.removeFirst()
+            lyricsCache.removeValue(forKey: oldest)
         }
     }
 }

@@ -1,16 +1,59 @@
 import SwiftUI
+import AppKit
+
+/// 独立管理偏好设置窗口，确保在后台代理（LSUIElement）模式下左上角红点可正常关闭且不会退出主程序
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    static let shared = SettingsWindowController()
+
+    private var window: NSWindow?
+
+    func show() {
+        if let existing = window {
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let settingsWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 390, height: 420),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        settingsWindow.title = "偏好设置"
+        settingsWindow.isReleasedWhenClosed = false
+        settingsWindow.delegate = self
+        settingsWindow.center()
+        settingsWindow.contentView = NSHostingView(rootView: SettingsView())
+
+        self.window = settingsWindow
+
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow.makeKeyAndOrderFront(nil)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.orderOut(nil)
+        return false
+    }
+}
 
 struct SettingsView: View {
-    @AppStorage("lyricOffset") var lyricOffset: Double = 0.4
-    @AppStorage("lineCount") var lineCount: Int = 2
-    @AppStorage("lyricColor") var lyricColor: String = "White"
-    
-    // 👇 新增：字体大小和描边开关
-    @AppStorage("fontSize") var fontSize: Double = 28.0
-    @AppStorage("showStroke") var showStroke: Bool = false
-    
-    let colors = ["White": "经典白", "Black":"雅典黑","Green": "荧光绿", "Pink": "猛男粉", "Blue": "忧郁蓝"]
-    let colorKeys = ["White", "Black","Green", "Pink", "Blue"]
+    @AppStorage("lyricOffset") private var lyricOffset: Double = 0.4
+    @AppStorage("lineCount") private var lineCount: Int = 2
+    @AppStorage("lyricColor") private var lyricColor: String = "White"
+    @AppStorage("fontSize") private var fontSize: Double = 28.0
+    @AppStorage("showStroke") private var showStroke: Bool = false
+    @AppStorage("isClickThrough") private var isClickThrough: Bool = false
+
+    private let colors = [
+        "White": "经典白",
+        "Black": "雅典黑",
+        "Green": "荧光绿",
+        "Pink": "猛男粉",
+        "Blue": "忧郁蓝"
+    ]
+    private let colorKeys = ["White", "Black", "Green", "Pink", "Blue"]
 
     var body: some View {
         Form {
@@ -20,32 +63,51 @@ struct SettingsView: View {
                     Text("双行").tag(2)
                 }
                 .pickerStyle(.segmented)
-                
+
                 Picker("歌词颜色:", selection: $lyricColor) {
                     ForEach(colorKeys, id: \.self) { key in
                         Text(colors[key] ?? key).tag(key)
                     }
                 }
-                
-                // 👇 新增：描边开关
+
                 Toggle("开启重型文字描边", isOn: $showStroke)
-                
-                // 👇 新增：字体大小调节滑块
+
                 VStack(alignment: .leading) {
                     Text(String(format: "主歌词字号: %.0f", fontSize))
                     Slider(value: $fontSize, in: 16...64, step: 1)
                 }
-                .padding(.top, 5)
+                .padding(.top, 4)
             }
-            
+
+            Section(header: Text("悬浮行为")) {
+                Toggle("锁定歌词位置（开启鼠标穿透）", isOn: Binding(
+                    get: { isClickThrough },
+                    set: { newValue in
+                        isClickThrough = newValue
+                        LyricPanelController.shared.setClickThrough(newValue)
+                    }
+                ))
+
+                Button("重置歌词窗口位置到屏幕底部居中") {
+                    LyricPanelController.shared.resetPosition()
+                }
+            }
+
             Section(header: Text("高级同步")) {
                 VStack(alignment: .leading) {
-                    Text(String(format: "歌词提前量: %.1f 秒", lyricOffset))
+                    HStack {
+                        Text(String(format: "歌词提前量: %+.1f 秒", lyricOffset))
+                        Spacer()
+                        Button("重置") {
+                            lyricOffset = 0.4
+                        }
+                        .controlSize(.small)
+                    }
                     Slider(value: $lyricOffset, in: -2.0...2.0, step: 0.1)
                 }
             }
         }
-        .padding(20)
-        .frame(width: 350, height: 320) // 稍微加高一点以容纳新选项
+        .formStyle(.grouped)
+        .frame(width: 390, height: 420)
     }
 }

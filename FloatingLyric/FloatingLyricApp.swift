@@ -1,32 +1,106 @@
 import SwiftUI
+import AppKit
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // 以 Accessory（代理）模式运行：不占 Dock，且允许 NSPanel 稳定浮于全屏应用与所有桌面之上
+        NSApp.setActivationPolicy(.accessory)
+        LyricPanelController.shared.show(musicManager: MusicManager.shared)
+    }
+}
 
 @main
 struct FloatingLyricApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @ObservedObject private var musicManager = MusicManager.shared
+
+    @AppStorage("isClickThrough") private var isClickThrough: Bool = false
+    @AppStorage("isLyricHidden") private var isLyricHidden: Bool = false
+    @AppStorage("lyricOffset") private var lyricOffset: Double = 0.4
+
     var body: some Scene {
-        WindowGroup {
-            ContentView()
-        }
-        .windowStyle(.hiddenTitleBar)
-        // 👇 商业级神技 1：强制系统的隐形窗口紧紧包裹住文字，解决无法移动到边缘的问题！
-        .windowResizability(.contentSize)
-        
-        Settings {
-            SettingsView()
-        }
-        
-        // 状态栏图标我们保留，因为对于一个隐藏了图标的悬浮窗，顶部有个菜单会非常方便
-        MenuBarExtra("悬浮歌词", systemImage: "music.note.list") {
-            if #available(macOS 13.0, *) {
-                SettingsLink { Text("⚙️ 偏好设置...") }
+        MenuBarExtra(
+            "悬浮歌词",
+            systemImage: isClickThrough ? "lock.fill" : "music.note.list"
+        ) {
+            // 当前播放信息
+            if musicManager.isPlaying {
+                let title = musicManager.artistName.isEmpty
+                    ? musicManager.trackName
+                    : "\(musicManager.trackName) - \(musicManager.artistName)"
+                Text(title)
+                    .lineLimit(1)
+                if !musicManager.currentLyricSource.isEmpty {
+                    Text("歌词源: \(musicManager.currentLyricSource)")
+                }
+                Divider()
             } else {
-                Button("⚙️ 偏好设置...") {
-                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                Text("未在播放")
+                Divider()
+            }
+
+            // 鼠标穿透（锁定位置）
+            Button(isClickThrough ? "解锁歌词（允许拖动）" : "锁定歌词（鼠标穿透）") {
+                let next = !isClickThrough
+                isClickThrough = next
+                LyricPanelController.shared.setClickThrough(next)
+            }
+
+            // 显示/隐藏歌词
+            Button(isLyricHidden ? "显示桌面歌词" : "隐藏桌面歌词") {
+                let next = !isLyricHidden
+                isLyricHidden = next
+                LyricPanelController.shared.setHidden(next)
+            }
+
+            Divider()
+
+            // 快捷同步微调
+            Menu(String(format: "同步偏移 (当前 %+.1fs)", lyricOffset)) {
+                Button("提前 0.5 秒 (+0.5s)") {
+                    lyricOffset = min(5.0, (lyricOffset + 0.5).roundedToTenth)
+                }
+                Button("提前 0.2 秒 (+0.2s)") {
+                    lyricOffset = min(5.0, (lyricOffset + 0.2).roundedToTenth)
+                }
+                Button("推迟 0.2 秒 (-0.2s)") {
+                    lyricOffset = max(-5.0, (lyricOffset - 0.2).roundedToTenth)
+                }
+                Button("推迟 0.5 秒 (-0.5s)") {
+                    lyricOffset = max(-5.0, (lyricOffset - 0.5).roundedToTenth)
+                }
+                Divider()
+                Button("重置为默认 (0.4s)") {
+                    lyricOffset = 0.4
                 }
             }
+
+            Button("重新搜索当前歌词") {
+                musicManager.retryFetchLyrics()
+            }
+            .disabled(!musicManager.isPlaying)
+
+            Button("重置歌词窗口位置") {
+                LyricPanelController.shared.resetPosition()
+            }
+
             Divider()
-            Button("❌ 退出应用") {
+
+            Button("偏好设置...") {
+                SettingsWindowController.shared.show()
+            }
+
+            Divider()
+
+            Button("退出应用") {
                 NSApplication.shared.terminate(nil)
             }
         }
+    }
+}
+
+private extension Double {
+    var roundedToTenth: Double {
+        (self * 10).rounded() / 10
     }
 }
