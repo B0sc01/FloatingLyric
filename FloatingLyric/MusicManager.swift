@@ -22,7 +22,7 @@ nonisolated private final class PlayerScriptRunner: @unchecked Sendable {
         "com.spotify.client"            // Spotify
     ]
 
-    private let queue = DispatchQueue(label: "com.floatinglyric.applescript", qos: .utility)
+    private let queue = DispatchQueue(label: "com.floatinglyric.applescript", qos: .userInitiated)
     private var compiledScripts: [String: NSAppleScript] = [:]
     private let mediaRemoteReader = MediaRemoteReader()
     private let qqMusicReader = QQMusicAccessibilityReader()
@@ -158,7 +158,7 @@ final class MusicManager: ObservableObject {
 
     private let scriptRunner = PlayerScriptRunner()
 
-    private var calibrationTimer: Timer?
+    private var calibrationTimer: DispatchSourceTimer?
     private var displayTimer: Timer?
     private var activeLyricTask: Task<Void, Never>?
 
@@ -189,7 +189,7 @@ final class MusicManager: ObservableObject {
     }
 
     deinit {
-        calibrationTimer?.invalidate()
+        calibrationTimer?.cancel()
         displayTimer?.invalidate()
         activeLyricTask?.cancel()
         DistributedNotificationCenter.default().removeObserver(self)
@@ -219,15 +219,22 @@ final class MusicManager: ObservableObject {
     }
 
     private func startTimers() {
-        // 1. 每 1.5 秒跨进程校准一次真实进度，大幅降低 CPU 占用
-        calibrationTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        // 1. 使用高精度 DispatchSourceTimer 每 1.0 秒后台校准一次，不受 RunLoop 模式切换影响
+        let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        source.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(100))
+        source.setEventHandler { [weak self] in
             self?.triggerImmediateSync()
         }
+        source.resume()
+        calibrationTimer = source
 
-        // 2. 每 0.1 秒在主线程做轻量级本地时间插值，保证歌词切换顺滑
-        displayTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        // 2. 每 0.1 秒在主线程做轻量级本地时间插值，加入 .common 模式确保菜单展开/后台切换时不中断
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             self?.tickDisplayTime()
         }
+        timer.tolerance = 0.02
+        RunLoop.main.add(timer, forMode: .common)
+        displayTimer = timer
     }
 
     func triggerImmediateSync() {

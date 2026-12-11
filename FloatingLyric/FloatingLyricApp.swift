@@ -2,10 +2,24 @@ import SwiftUI
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var activityToken: NSObjectProtocol?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 禁用 macOS App Nap，防止后台运行时定时器被系统降频导致切歌不同步
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "Keep floating desktop lyrics synchronized in real time"
+        )
         // 以 Accessory（代理）模式运行：不占 Dock，且允许 NSPanel 稳定浮于全屏应用与所有桌面之上
         NSApp.setActivationPolicy(.accessory)
         LyricPanelController.shared.show(musicManager: MusicManager.shared)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
     }
 }
 

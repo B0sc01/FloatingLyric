@@ -306,7 +306,7 @@ nonisolated final class NetEaseMusicReader: @unchecked Sendable {
         guard AXIsProcessTrusted() else { return nil }
 
         let appElement = AXUIElementCreateApplication(pid)
-        guard let isPlaying = checkMenuBarIsPlaying(appElement) else { return nil }
+        let menuIsPlaying = checkMenuBarIsPlaying(appElement)
 
         let now = Date()
         guard let latest = readLatestHistoryTrack() else {
@@ -314,10 +314,18 @@ nonisolated final class NetEaseMusicReader: @unchecked Sendable {
             return nil
         }
 
+        let elapsedSinceStart = now.timeIntervalSince1970 - (Double(latest.playtime) / 1000.0)
+        // 如果切到其它桌面导致菜单栏 AX 暂时返回 nil，且当前曲目仍在合理播放时长内，保持播放态不误判中断
+        let isPlaying: Bool
+        if let menuState = menuIsPlaying {
+            isPlaying = menuState
+        } else {
+            isPlaying = (elapsedSinceStart >= 0 && latest.duration > 0 && elapsedSinceStart <= latest.duration)
+        }
+
         if latest.playtime != trackedPlaytime {
             trackedPlaytime = latest.playtime
             // 利用网易云记录的精确起播毫秒时间戳计算当前进度（即使半路打开 FloatingLyric 也能对齐）
-            let elapsedSinceStart = now.timeIntervalSince1970 - (Double(latest.playtime) / 1000.0)
             if elapsedSinceStart >= 0 && (latest.duration <= 0 || elapsedSinceStart <= latest.duration + 5.0) {
                 accumulatedPosition = elapsedSinceStart
             } else {
@@ -371,7 +379,7 @@ nonisolated final class NetEaseMusicReader: @unchecked Sendable {
         }
         defer { sqlite3_close(db) }
 
-        sqlite3_busy_timeout(db, 100)
+        sqlite3_busy_timeout(db, 300)
 
         let sql = "SELECT playtime, jsonStr FROM historyTracks ORDER BY playtime DESC LIMIT 1;"
         var stmt: OpaquePointer?
