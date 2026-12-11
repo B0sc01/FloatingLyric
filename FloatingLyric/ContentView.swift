@@ -8,6 +8,7 @@ struct ContentView: View {
     @AppStorage("fontSize") private var fontSize: Double = 28.0
     @AppStorage("showStroke") private var showStroke: Bool = false
     @AppStorage("isClickThrough") private var isClickThrough: Bool = false
+    @AppStorage("convertToSimplified") private var convertToSimplified: Bool = true
 
     private var themeColor: Color {
         switch lyricColor {
@@ -74,8 +75,11 @@ struct ContentView: View {
 
     @ViewBuilder
     private func lyricText(_ text: String, size: CGFloat, weight: Font.Weight, opacity: Double) -> some View {
+        let displayText = convertToSimplified
+            ? (text.applyingTransform(StringTransform(rawValue: "Hant-Hans"), reverse: false) ?? text)
+            : text
         let shadowColor: Color = (lyricColor == "Black") ? .white : .black
-        let baseText = Text(text)
+        let baseText = Text(displayText)
             .font(.system(size: size, weight: weight))
             .foregroundColor(themeColor.opacity(opacity))
             .multilineTextAlignment(.center)

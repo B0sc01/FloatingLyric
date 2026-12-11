@@ -45,6 +45,7 @@ struct SettingsView: View {
     @AppStorage("fontSize") private var fontSize: Double = 28.0
     @AppStorage("showStroke") private var showStroke: Bool = false
     @AppStorage("isClickThrough") private var isClickThrough: Bool = false
+    @AppStorage("convertToSimplified") private var convertToSimplified: Bool = true
 
     private let colors = [
         "White": "经典白",
@@ -71,6 +72,7 @@ struct SettingsView: View {
                 }
 
                 Toggle("开启重型文字描边", isOn: $showStroke)
+                Toggle("歌词自动转为简体中文", isOn: $convertToSimplified)
 
                 VStack(alignment: .leading) {
                     Text(String(format: "主歌词字号: %.0f", fontSize))
