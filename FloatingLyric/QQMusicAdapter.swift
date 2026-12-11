@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import ApplicationServices
+import SQLite3
 
 /// 通用播放器状态快照
 nonisolated struct PlaybackSnapshot: Sendable {
@@ -10,9 +11,9 @@ nonisolated struct PlaybackSnapshot: Sendable {
     let position: Double
     let duration: Double
     let syncDate: Date
-    let needsAccessibilityForQQMusic: Bool
+    let needsAccessibilityPermission: Bool
 
-    static func stopped(needsAccessibilityForQQMusic: Bool = false) -> PlaybackSnapshot {
+    static func stopped(needsAccessibilityPermission: Bool = false) -> PlaybackSnapshot {
         PlaybackSnapshot(
             isPlaying: false,
             trackName: "",
@@ -20,7 +21,7 @@ nonisolated struct PlaybackSnapshot: Sendable {
             position: 0,
             duration: 0,
             syncDate: Date(),
-            needsAccessibilityForQQMusic: needsAccessibilityForQQMusic
+            needsAccessibilityPermission: needsAccessibilityPermission
         )
     }
 }
@@ -77,7 +78,7 @@ nonisolated final class MediaRemoteReader: @unchecked Sendable {
                 position: max(0, computedPosition),
                 duration: max(0, duration),
                 syncDate: now,
-                needsAccessibilityForQQMusic: false
+                needsAccessibilityPermission: false
             )
         }
 
@@ -208,7 +209,7 @@ nonisolated final class QQMusicAccessibilityReader: @unchecked Sendable {
             position: currentPos,
             duration: 0,
             syncDate: now,
-            needsAccessibilityForQQMusic: false
+            needsAccessibilityPermission: false
         )
     }
 
@@ -282,5 +283,171 @@ nonisolated final class QQMusicAccessibilityReader: @unchecked Sendable {
             return nil
         }
         return (obj as! AXUIElement)
+    }
+}
+
+/// 3. 网易云音乐 Mac 版（3.x CEF 客户端）适配：
+/// - 通过 AXMenuBar -> "控制" -> "暂停"/"播放" 精准检测播放状态（即使关闭主窗口也能检测）
+/// - 以只读方式读取本地 `sqlite_storage.sqlite3` 的 `historyTracks` 获取歌名、歌手、时长与起播毫秒时间戳
+nonisolated final class NetEaseMusicReader: @unchecked Sendable {
+    static let bundleIdentifier = "com.netease.163music"
+
+    private var trackedPlaytime: Int64 = 0
+    private var accumulatedPosition: Double = 0.0
+    private var playStartDate: Date?
+    private var wasPlaying: Bool = false
+
+    private let dbPath: String = {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/Library/Containers/com.netease.163music/Data/Documents/storage/sqlite_storage.sqlite3"
+    }()
+
+    func fetchSnapshotSync(pid: pid_t) -> PlaybackSnapshot? {
+        guard AXIsProcessTrusted() else { return nil }
+
+        let appElement = AXUIElementCreateApplication(pid)
+        guard let isPlaying = checkMenuBarIsPlaying(appElement) else { return nil }
+
+        let now = Date()
+        guard let latest = readLatestHistoryTrack() else {
+            pauseTimer(at: now)
+            return nil
+        }
+
+        if latest.playtime != trackedPlaytime {
+            trackedPlaytime = latest.playtime
+            // 利用网易云记录的精确起播毫秒时间戳计算当前进度（即使半路打开 FloatingLyric 也能对齐）
+            let elapsedSinceStart = now.timeIntervalSince1970 - (Double(latest.playtime) / 1000.0)
+            if elapsedSinceStart >= 0 && (latest.duration <= 0 || elapsedSinceStart <= latest.duration + 5.0) {
+                accumulatedPosition = elapsedSinceStart
+            } else {
+                accumulatedPosition = 0.0
+            }
+            playStartDate = isPlaying ? now : nil
+            wasPlaying = isPlaying
+        } else if isPlaying && !wasPlaying {
+            playStartDate = now
+            wasPlaying = true
+        } else if !isPlaying && wasPlaying {
+            pauseTimer(at: now)
+        }
+
+        guard isPlaying else { return nil }
+
+        let currentPos: Double
+        if let start = playStartDate {
+            currentPos = accumulatedPosition + max(0, now.timeIntervalSince(start))
+        } else {
+            currentPos = accumulatedPosition
+        }
+
+        return PlaybackSnapshot(
+            isPlaying: true,
+            trackName: latest.title,
+            artistName: latest.artist,
+            position: currentPos,
+            duration: latest.duration,
+            syncDate: now,
+            needsAccessibilityPermission: false
+        )
+    }
+
+    private func pauseTimer(at now: Date) {
+        if let start = playStartDate {
+            accumulatedPosition += max(0, now.timeIntervalSince(start))
+        }
+        playStartDate = nil
+        wasPlaying = false
+    }
+
+    private func readLatestHistoryTrack() -> (playtime: Int64, title: String, artist: String, duration: Double)? {
+        guard FileManager.default.fileExists(atPath: dbPath) else { return nil }
+
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(dbPath, &db, flags, nil) == SQLITE_OK, let db = db else {
+            if let db = db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(db) }
+
+        sqlite3_busy_timeout(db, 100)
+
+        let sql = "SELECT playtime, jsonStr FROM historyTracks ORDER BY playtime DESC LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+
+        let playtime = sqlite3_column_int64(stmt, 0)
+        guard let cStr = sqlite3_column_text(stmt, 1) else { return nil }
+        let jsonStr = String(cString: cStr)
+
+        guard let data = jsonStr.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let title = json["name"] as? String,
+              !title.isEmpty else {
+            return nil
+        }
+
+        var artist = ""
+        if let artists = json["artists"] as? [[String: Any]] {
+            let names = artists.compactMap { $0["name"] as? String }.filter { !$0.isEmpty }
+            artist = names.joined(separator: " / ")
+        }
+
+        let durationMs = (json["duration"] as? Double) ?? 0.0
+        let durationSec = durationMs > 1000 ? durationMs / 1000.0 : durationMs
+
+        return (playtime, title, artist, durationSec)
+    }
+
+    private func checkMenuBarIsPlaying(_ appElement: AXUIElement) -> Bool? {
+        var menuBarObj: AnyObject?
+        guard AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &menuBarObj) == .success,
+              let menuBar = menuBarObj,
+              CFGetTypeID(menuBar) == AXUIElementGetTypeID() else {
+            return nil
+        }
+
+        var itemsObj: AnyObject?
+        guard AXUIElementCopyAttributeValue(menuBar as! AXUIElement, kAXChildrenAttribute as CFString, &itemsObj) == .success,
+              let menuItems = itemsObj as? [AXUIElement] else {
+            return nil
+        }
+
+        for item in menuItems {
+            var titleObj: AnyObject?
+            let title = (AXUIElementCopyAttributeValue(item, kAXTitleAttribute as CFString, &titleObj) == .success)
+                ? (titleObj as? String ?? "")
+                : ""
+            if title == "控制" || title == "播放控制" || title.lowercased() == "controls" || title.lowercased() == "playback" {
+                var subMenusObj: AnyObject?
+                if AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &subMenusObj) == .success,
+                   let subMenus = subMenusObj as? [AXUIElement],
+                   let firstMenu = subMenus.first {
+                    var subItemsObj: AnyObject?
+                    if AXUIElementCopyAttributeValue(firstMenu, kAXChildrenAttribute as CFString, &subItemsObj) == .success,
+                       let subItems = subItemsObj as? [AXUIElement] {
+                        for sub in subItems {
+                            var subTitleObj: AnyObject?
+                            let subTitle = (AXUIElementCopyAttributeValue(sub, kAXTitleAttribute as CFString, &subTitleObj) == .success)
+                                ? (subTitleObj as? String ?? "")
+                                : ""
+                            if subTitle.contains("暂停") || subTitle.lowercased().contains("pause") {
+                                return true
+                            }
+                            if subTitle == "播放" || subTitle.lowercased() == "play" {
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return nil
     }
 }

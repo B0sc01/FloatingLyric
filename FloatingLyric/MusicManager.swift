@@ -26,6 +26,7 @@ nonisolated private final class PlayerScriptRunner: @unchecked Sendable {
     private var compiledScripts: [String: NSAppleScript] = [:]
     private let mediaRemoteReader = MediaRemoteReader()
     private let qqMusicReader = QQMusicAccessibilityReader()
+    private let netEaseReader = NetEaseMusicReader()
 
     func fetchSnapshot(completion: @escaping @Sendable (PlaybackSnapshot) -> Void) {
         queue.async { [weak self] in
@@ -101,7 +102,7 @@ nonisolated private final class PlayerScriptRunner: @unchecked Sendable {
                         position: newTime,
                         duration: newDuration,
                         syncDate: Date(),
-                        needsAccessibilityForQQMusic: false
+                        needsAccessibilityPermission: false
                     )
                 }
             }
@@ -112,7 +113,9 @@ nonisolated private final class PlayerScriptRunner: @unchecked Sendable {
             return mrSnapshot
         }
 
-        // 3. macOS 15.4+ 适配 QQ 音乐（通过系统辅助功能读取播放栏）
+        // 3. macOS 15.4+ 适配 QQ 音乐与网易云音乐（通过辅助功能 / 本地只读记录）
+        var needsAccessibility = false
+
         if let qqApp = runningApps.first(where: {
             guard let id = $0.bundleIdentifier else { return false }
             return QQMusicAccessibilityReader.bundleIdentifiers.contains(id)
@@ -121,13 +124,22 @@ nonisolated private final class PlayerScriptRunner: @unchecked Sendable {
                 if let qqSnapshot = qqMusicReader.fetchSnapshotSync(pid: qqApp.processIdentifier) {
                     return qqSnapshot
                 }
-                return .stopped(needsAccessibilityForQQMusic: false)
             } else {
-                return .stopped(needsAccessibilityForQQMusic: true)
+                needsAccessibility = true
             }
         }
 
-        return .stopped(needsAccessibilityForQQMusic: false)
+        if let netEaseApp = runningApps.first(where: { $0.bundleIdentifier == NetEaseMusicReader.bundleIdentifier }) {
+            if QQMusicAccessibilityReader.isAccessibilityTrusted() {
+                if let neSnapshot = netEaseReader.fetchSnapshotSync(pid: netEaseApp.processIdentifier) {
+                    return neSnapshot
+                }
+            } else {
+                needsAccessibility = true
+            }
+        }
+
+        return .stopped(needsAccessibilityPermission: needsAccessibility)
     }
 }
 
@@ -142,7 +154,7 @@ final class MusicManager: ObservableObject {
     @Published var currentLyricText: String = "正在搜索歌词..."
     @Published var nextLyricText: String = ""
     @Published var currentLyricSource: String = ""
-    @Published var needsAccessibilityForQQMusic: Bool = false
+    @Published var needsAccessibilityPermission: Bool = false
 
     private let scriptRunner = PlayerScriptRunner()
 
@@ -222,8 +234,8 @@ final class MusicManager: ObservableObject {
         scriptRunner.fetchSnapshot { [weak self] snapshot in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if self.needsAccessibilityForQQMusic != snapshot.needsAccessibilityForQQMusic {
-                    self.needsAccessibilityForQQMusic = snapshot.needsAccessibilityForQQMusic
+                if self.needsAccessibilityPermission != snapshot.needsAccessibilityPermission {
+                    self.needsAccessibilityPermission = snapshot.needsAccessibilityPermission
                 }
                 if snapshot.isPlaying {
                     self.applyPlaybackState(
