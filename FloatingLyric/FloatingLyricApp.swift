@@ -52,7 +52,7 @@ struct FloatingLyricApp: App {
             return musicManager.trackName
         }
 
-        let maxChars = 26
+        let maxChars = 20
         if raw.count > maxChars {
             return String(raw.prefix(maxChars)) + "…"
         }
@@ -82,21 +82,21 @@ struct FloatingLyricApp: App {
                 Divider()
             }
 
-            // 显示模式切换
-            Menu("显示模式") {
-                Button(displayMode == "floating" ? "✓ 桌面悬浮" : "桌面悬浮") {
-                    displayMode = "floating"
-                    LyricPanelController.shared.setDisplayMode("floating")
+            // 显示模式直接平铺（单层直点，无需展开二级子菜单）
+            Picker("显示模式", selection: Binding(
+                get: { displayMode },
+                set: { newValue in
+                    displayMode = newValue
+                    LyricPanelController.shared.setDisplayMode(newValue)
                 }
-                Button(displayMode == "menuBar" ? "✓ 顶部菜单栏" : "顶部菜单栏") {
-                    displayMode = "menuBar"
-                    LyricPanelController.shared.setDisplayMode("menuBar")
-                }
-                Button(displayMode == "both" ? "✓ 桌面 + 菜单栏同时显示" : "桌面 + 菜单栏同时显示") {
-                    displayMode = "both"
-                    LyricPanelController.shared.setDisplayMode("both")
-                }
+            )) {
+                Text("桌面悬浮").tag("floating")
+                Text("顶部菜单栏").tag("menuBar")
+                Text("桌面 + 菜单栏").tag("both")
             }
+            .pickerStyle(.inline)
+
+            Divider()
 
             // 鼠标穿透（锁定位置，桌面悬浮相关）
             if displayMode != "menuBar" {
