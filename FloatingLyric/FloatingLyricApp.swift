@@ -28,15 +28,39 @@ struct FloatingLyricApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @ObservedObject private var musicManager = MusicManager.shared
 
+    @AppStorage("displayMode") private var displayMode: String = "floating"
     @AppStorage("isClickThrough") private var isClickThrough: Bool = false
     @AppStorage("isLyricHidden") private var isLyricHidden: Bool = false
     @AppStorage("lyricOffset") private var lyricOffset: Double = 0.4
+    @AppStorage("convertToSimplified") private var convertToSimplified: Bool = true
+
+    private var showLyricsInMenuBar: Bool {
+        (displayMode == "menuBar" || displayMode == "both") && !isLyricHidden && musicManager.isPlaying
+    }
+
+    private var formattedMenuBarLyric: String {
+        var raw = musicManager.currentLyricText
+            .components(separatedBy: .newlines)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if convertToSimplified {
+            raw = raw.applyingTransform(StringTransform(rawValue: "Hant-Hans"), reverse: false) ?? raw
+        }
+
+        if raw.isEmpty {
+            return musicManager.trackName
+        }
+
+        let maxChars = 26
+        if raw.count > maxChars {
+            return String(raw.prefix(maxChars)) + "…"
+        }
+        return raw
+    }
 
     var body: some Scene {
-        MenuBarExtra(
-            "悬浮歌词",
-            systemImage: isClickThrough ? "lock.fill" : "music.note.list"
-        ) {
+        MenuBarExtra {
             // 当前播放信息
             if musicManager.isPlaying {
                 let title = musicManager.artistName.isEmpty
@@ -58,15 +82,33 @@ struct FloatingLyricApp: App {
                 Divider()
             }
 
-            // 鼠标穿透（锁定位置）
-            Button(isClickThrough ? "解锁歌词（允许拖动）" : "锁定歌词（鼠标穿透）") {
-                let next = !isClickThrough
-                isClickThrough = next
-                LyricPanelController.shared.setClickThrough(next)
+            // 显示模式切换
+            Menu("显示模式") {
+                Button(displayMode == "floating" ? "✓ 桌面悬浮" : "桌面悬浮") {
+                    displayMode = "floating"
+                    LyricPanelController.shared.setDisplayMode("floating")
+                }
+                Button(displayMode == "menuBar" ? "✓ 顶部菜单栏" : "顶部菜单栏") {
+                    displayMode = "menuBar"
+                    LyricPanelController.shared.setDisplayMode("menuBar")
+                }
+                Button(displayMode == "both" ? "✓ 桌面 + 菜单栏同时显示" : "桌面 + 菜单栏同时显示") {
+                    displayMode = "both"
+                    LyricPanelController.shared.setDisplayMode("both")
+                }
+            }
+
+            // 鼠标穿透（锁定位置，桌面悬浮相关）
+            if displayMode != "menuBar" {
+                Button(isClickThrough ? "解锁歌词（允许拖动）" : "锁定歌词（鼠标穿透）") {
+                    let next = !isClickThrough
+                    isClickThrough = next
+                    LyricPanelController.shared.setClickThrough(next)
+                }
             }
 
             // 显示/隐藏歌词
-            Button(isLyricHidden ? "显示桌面歌词" : "隐藏桌面歌词") {
+            Button(isLyricHidden ? "显示歌词" : "隐藏歌词") {
                 let next = !isLyricHidden
                 isLyricHidden = next
                 LyricPanelController.shared.setHidden(next)
@@ -99,8 +141,10 @@ struct FloatingLyricApp: App {
             }
             .disabled(!musicManager.isPlaying)
 
-            Button("重置歌词窗口位置") {
-                LyricPanelController.shared.resetPosition()
+            if displayMode != "menuBar" {
+                Button("重置歌词窗口位置") {
+                    LyricPanelController.shared.resetPosition()
+                }
             }
 
             Divider()
@@ -117,6 +161,12 @@ struct FloatingLyricApp: App {
 
             Button("退出应用") {
                 NSApplication.shared.terminate(nil)
+            }
+        } label: {
+            if showLyricsInMenuBar {
+                Text("♪ \(formattedMenuBarLyric)")
+            } else {
+                Image(systemName: isClickThrough ? "lock.fill" : "music.note.list")
             }
         }
     }

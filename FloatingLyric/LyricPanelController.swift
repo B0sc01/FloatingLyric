@@ -44,6 +44,14 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
         UserDefaults.standard.bool(forKey: "isLyricHidden")
     }
 
+    private var displayMode: String {
+        UserDefaults.standard.string(forKey: "displayMode") ?? "floating"
+    }
+
+    private var shouldShowDesktopPanel: Bool {
+        !isHiddenByUser && displayMode != "menuBar"
+    }
+
     private var isClickThrough: Bool {
         UserDefaults.standard.bool(forKey: "isClickThrough")
     }
@@ -51,9 +59,7 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
     func show(musicManager: MusicManager) {
         if let existingPanel = panel {
             applyInteractionState()
-            if !isHiddenByUser {
-                existingPanel.orderFrontRegardless()
-            }
+            applyVisibilityState()
             return
         }
 
@@ -71,12 +77,7 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
         self.panel = newPanel
         restoreOrCenterPosition()
         applyInteractionState()
-
-        if !isHiddenByUser {
-            newPanel.orderFrontRegardless()
-        } else {
-            newPanel.orderOut(nil)
-        }
+        applyVisibilityState()
 
         observeWorkspaceChanges()
     }
@@ -88,18 +89,27 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
 
     func setHidden(_ hidden: Bool) {
         UserDefaults.standard.set(hidden, forKey: "isLyricHidden")
+        applyVisibilityState()
+    }
+
+    func setDisplayMode(_ mode: String) {
+        UserDefaults.standard.set(mode, forKey: "displayMode")
+        applyVisibilityState()
+    }
+
+    func applyVisibilityState() {
         guard let panel = panel else { return }
-        if hidden {
-            panel.orderOut(nil)
-        } else {
+        if shouldShowDesktopPanel {
             panel.orderFrontRegardless()
+        } else {
+            panel.orderOut(nil)
         }
     }
 
     func resetPosition() {
         UserDefaults.standard.set(false, forKey: hasSavedOriginKey)
         centerNearBottomOfMainScreen()
-        if !isHiddenByUser {
+        if shouldShowDesktopPanel {
             panel?.orderFrontRegardless()
         }
     }
@@ -183,7 +193,7 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
     }
 
     @objc private func handleActiveSpaceDidChange() {
-        guard let panel = panel, !isHiddenByUser else { return }
+        guard let panel = panel, shouldShowDesktopPanel else { return }
         // 切换桌面或进入/退出全屏空间后，主动确保悬浮面板位于最前
         DispatchQueue.main.async {
             panel.orderFrontRegardless()
@@ -195,7 +205,7 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
         DispatchQueue.main.async {
             let clamped = self.clampOriginToVisibleScreens(panel.frame.origin, size: panel.frame.size)
             panel.setFrameOrigin(clamped)
-            if !self.isHiddenByUser {
+            if self.shouldShowDesktopPanel {
                 panel.orderFrontRegardless()
             }
         }

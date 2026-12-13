@@ -15,7 +15,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
 
         let settingsWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 390, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 410, height: 470),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -39,6 +39,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 }
 
 struct SettingsView: View {
+    @AppStorage("displayMode") private var displayMode: String = "floating"
     @AppStorage("lyricOffset") private var lyricOffset: Double = 0.4
     @AppStorage("lineCount") private var lineCount: Int = 2
     @AppStorage("lyricColor") private var lyricColor: String = "White"
@@ -59,6 +60,19 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section(header: Text("外观设置")) {
+                Picker("显示模式:", selection: Binding(
+                    get: { displayMode },
+                    set: { newValue in
+                        displayMode = newValue
+                        LyricPanelController.shared.setDisplayMode(newValue)
+                    }
+                )) {
+                    Text("桌面悬浮").tag("floating")
+                    Text("顶部菜单栏").tag("menuBar")
+                    Text("同时显示").tag("both")
+                }
+                .pickerStyle(.segmented)
+
                 Picker("显示行数:", selection: $lineCount) {
                     Text("单行").tag(1)
                     Text("双行").tag(2)
@@ -110,6 +124,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 390, height: 420)
+        .frame(width: 410, height: 470)
     }
 }
