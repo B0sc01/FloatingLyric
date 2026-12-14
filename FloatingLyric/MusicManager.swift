@@ -149,7 +149,8 @@ final class MusicManager: ObservableObject {
     @Published var trackName: String = "等待播放..."
     @Published var isPlaying: Bool = false
     @Published var artistName: String = ""
-    @Published var currentTime: Double = 0.0
+    // 注意：currentTime 不使用 @Published，避免 0.1s 计时器每秒触发 10 次无意义的 SwiftUI 全量重绘导致全屏动画卡顿
+    var currentTime: Double = 0.0
     @Published var lyrics: [LyricLine] = []
     @Published var currentLyricText: String = "正在搜索歌词..."
     @Published var nextLyricText: String = ""
@@ -167,6 +168,7 @@ final class MusicManager: ObservableObject {
     private var anchorDate: Date = Date()
     private var currentDuration: Double = 0.0
     private var currentTrackKey: String = ""
+    private var consecutiveStoppedCount: Int = 0
 
     // 内存缓存（带容量上限）+ 磁盘缓存
     private var lyricsCache: [String: [LyricLine]] = [:]
@@ -213,14 +215,35 @@ final class MusicManager: ObservableObject {
         }
     }
 
-    @objc private func handlePlayerNotification() {
-        // 播放器状态变化时立即触发一次后台校准
+    @objc private func handlePlayerNotification(_ notification: Notification) {
+        // Apple Music / Spotify 广播通知自带曲目和播放状态，直接即时响应再触发进度校准
+        if let info = notification.userInfo,
+           let state = info["Player State"] as? String {
+            if state == "Playing",
+               let name = info["Name"] as? String, !name.isEmpty {
+                let artist = (info["Artist"] as? String) ?? ""
+                let totalMs = (info["Total Time"] as? Double) ?? 0.0
+                let durationSec = totalMs > 1000 ? totalMs / 1000.0 : totalMs
+                let newKey = "\(artist)-\(name)"
+                if newKey != self.currentTrackKey {
+                    self.applyPlaybackState(
+                        trackName: name,
+                        artistName: artist,
+                        position: 0.0,
+                        duration: durationSec,
+                        syncDate: Date()
+                    )
+                }
+            } else if state == "Paused" || state == "Stopped" {
+                self.isPlaying = false
+            }
+        }
         triggerImmediateSync()
     }
 
     private func startTimers() {
         // 1. 使用高精度 DispatchSourceTimer 每 1.0 秒后台校准一次，不受 RunLoop 模式切换影响
-        let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        let source = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
         source.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(100))
         source.setEventHandler { [weak self] in
             self?.triggerImmediateSync()
@@ -245,6 +268,7 @@ final class MusicManager: ObservableObject {
                     self.needsAccessibilityPermission = snapshot.needsAccessibilityPermission
                 }
                 if snapshot.isPlaying {
+                    self.consecutiveStoppedCount = 0
                     self.applyPlaybackState(
                         trackName: snapshot.trackName,
                         artistName: snapshot.artistName,
@@ -253,7 +277,11 @@ final class MusicManager: ObservableObject {
                         syncDate: snapshot.syncDate
                     )
                 } else if self.isPlaying {
-                    self.isPlaying = false
+                    // 连续 2 次确认未在播放再隐藏，防止单次 AppleEvent 瞬时超时导致全屏歌词闪烁/卡住
+                    self.consecutiveStoppedCount += 1
+                    if self.consecutiveStoppedCount >= 2 {
+                        self.isPlaying = false
+                    }
                 }
             }
         }
@@ -273,7 +301,9 @@ final class MusicManager: ObservableObject {
         duration newDuration: Double,
         syncDate: Date
     ) {
-        self.isPlaying = true
+        if !self.isPlaying {
+            self.isPlaying = true
+        }
         self.anchorPosition = newTime
         self.anchorDate = syncDate
         self.currentTime = newTime
@@ -290,8 +320,8 @@ final class MusicManager: ObservableObject {
             self.nextLyricText = ""
             self.fetchLyrics(title: newTrackName, artist: newArtistName, duration: newDuration, trackKey: newTrackKey)
         } else {
-            self.trackName = newTrackName
-            self.artistName = newArtistName
+            if self.trackName != newTrackName { self.trackName = newTrackName }
+            if self.artistName != newArtistName { self.artistName = newArtistName }
         }
 
         self.updateDisplayedLyric()

@@ -16,11 +16,12 @@ final class FloatingLyricPanel: NSPanel {
 
         isFloatingPanel = true
         hidesOnDeactivate = false
+        canHide = false
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
-        // .statusBar 层级可稳定浮在全屏应用与普通窗口上方
-        level = .statusBar
+        // 高于普通全屏窗口与状态栏的层级，确保全屏应用内始终可见且不被遮挡
+        level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
         collectionBehavior = [
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
@@ -194,9 +195,15 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
 
     @objc private func handleActiveSpaceDidChange() {
         guard let panel = panel, shouldShowDesktopPanel else { return }
-        // 切换桌面或进入/退出全屏空间后，主动确保悬浮面板位于最前
+        // 切换桌面或进入/退出全屏空间后（含动画结束后），主动置顶并强制刷新视图
         DispatchQueue.main.async {
             panel.orderFrontRegardless()
+            panel.contentView?.needsDisplay = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self = self, let panel = self.panel, self.shouldShowDesktopPanel else { return }
+            panel.orderFrontRegardless()
+            panel.contentView?.needsDisplay = true
         }
     }
 
