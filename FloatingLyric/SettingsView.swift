@@ -44,7 +44,7 @@ struct SettingsView: View {
     @AppStorage("lineCount") private var lineCount: Int = 2
     @AppStorage("lyricColor") private var lyricColor: String = "White"
     @AppStorage("fontSize") private var fontSize: Double = 28.0
-    @AppStorage("maxLyricWidth") private var maxLyricWidth: Double = 600.0
+    @AppStorage("maxLyricWidth") private var maxLyricWidth: Double = 900.0
     @AppStorage("showStroke") private var showStroke: Bool = false
     @AppStorage("isClickThrough") private var isClickThrough: Bool = false
     @AppStorage("convertToSimplified") private var convertToSimplified: Bool = true
@@ -97,7 +97,7 @@ struct SettingsView: View {
 
                 VStack(alignment: .leading) {
                     Text(String(format: "最大换行宽度: %.0f px（框体自动贴合文字）", maxLyricWidth))
-                    Slider(value: $maxLyricWidth, in: 260...900, step: 20)
+                    Slider(value: $maxLyricWidth, in: 400...1600, step: 20)
                 }
                 .padding(.top, 4)
             }

@@ -9,7 +9,7 @@ struct ContentView: View {
     @AppStorage("showStroke") private var showStroke: Bool = false
     @AppStorage("isClickThrough") private var isClickThrough: Bool = false
     @AppStorage("convertToSimplified") private var convertToSimplified: Bool = true
-    @AppStorage("maxLyricWidth") private var maxLyricWidth: Double = 600.0
+    @AppStorage("maxLyricWidth") private var maxLyricWidth: Double = 900.0
 
     @State private var isHovering: Bool = false
 
@@ -96,13 +96,22 @@ struct ContentView: View {
             ? (text.applyingTransform(StringTransform(rawValue: "Hant-Hans"), reverse: false) ?? text)
             : text
         let shadowColor: Color = (lyricColor == "Black") ? .white : .black
+        let nsWeight: NSFont.Weight = (weight == .bold) ? .bold : .medium
+        let font = NSFont.systemFont(ofSize: size, weight: nsWeight)
+        let maxLineWidth = displayText
+            .components(separatedBy: .newlines)
+            .map { ceil(($0 as NSString).size(withAttributes: [.font: font]).width) }
+            .max() ?? 0
+        let limit = CGFloat(maxLyricWidth)
+        let needsWrap = maxLineWidth + 8 > limit
+
         let baseText = Text(displayText)
             .font(.system(size: size, weight: weight))
             .foregroundColor(themeColor.opacity(opacity))
             .multilineTextAlignment(.center)
-            .lineLimit(3)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: CGFloat(maxLyricWidth))
+            .lineLimit(needsWrap ? 3 : nil)
+            .frame(width: needsWrap ? limit : nil)
+            .fixedSize(horizontal: !needsWrap, vertical: true)
 
         if showStroke {
             baseText
