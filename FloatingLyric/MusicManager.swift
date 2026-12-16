@@ -179,7 +179,8 @@ final class MusicManager: ObservableObject {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
-        let dir = caches.appendingPathComponent("FloatingLyric/LyricsCache", isDirectory: true)
+        // 升级为 LyricsCacheV2，自动淘汰旧版未校验歌名可能误存的错配歌词缓存
+        let dir = caches.appendingPathComponent("FloatingLyric/LyricsCacheV2", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()

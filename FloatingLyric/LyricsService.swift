@@ -88,19 +88,26 @@ nonisolated final class LyricsService: Sendable {
             return nil
         }
 
-        let validCandidates = items.compactMap { item -> (lrc: String, diff: Double)? in
+        let validCandidates = items.compactMap { item -> (lrc: String, score: Double)? in
             guard let lrc = item["syncedLyrics"] as? String, hasSyncedTimestamps(lrc) else {
                 return nil
             }
+            let candTitle = (item["trackName"] as? String) ?? ""
+            let candArtist = (item["artistName"] as? String) ?? ""
+            // 严格校验歌名匹配，防止搜到同专辑的其它歌曲（如搜“薛之谦 意外”命中《意外》专辑里的《丑八怪》）
+            guard isTitleMatch(expected: title, candidate: candTitle) else {
+                return nil
+            }
+            let artistPenalty: Double = (!artist.isEmpty && !isArtistMatch(expected: artist, candidate: candArtist)) ? 50.0 : 0.0
             let itemDur = (item["duration"] as? Double) ?? 0
-            let diff = (duration > 0 && itemDur > 0) ? abs(itemDur - duration) : 999
-            return (lrc, diff)
+            let durDiff = (duration > 0 && itemDur > 0) ? abs(itemDur - duration) : 10.0
+            if duration > 0 && itemDur > 0 && durDiff > 25.0 {
+                return nil
+            }
+            return (lrc, artistPenalty + durDiff)
         }
 
-        if duration > 0 {
-            return validCandidates.min(by: { $0.diff < $1.diff })?.lrc
-        }
-        return validCandidates.first?.lrc
+        return validCandidates.min(by: { $0.score < $1.score })?.lrc
     }
 
     // MARK: - 3. 网易云音乐
@@ -111,7 +118,7 @@ nonisolated final class LyricsService: Sendable {
         searchComponents?.queryItems = [
             URLQueryItem(name: "s", value: query),
             URLQueryItem(name: "type", value: "1"),
-            URLQueryItem(name: "limit", value: "6")
+            URLQueryItem(name: "limit", value: "8")
         ]
         guard let searchURL = searchComponents?.url,
               let searchData = await requestData(url: searchURL, referer: "https://music.163.com/"),
@@ -122,23 +129,27 @@ nonisolated final class LyricsService: Sendable {
             return nil
         }
 
-        // 按时长接近度排序，依次尝试前 3 首候选
-        let rankedSongs = songs.sorted { lhs, rhs in
-            let lDur = ((lhs["duration"] as? Double) ?? 0) / 1000.0
-            let rDur = ((rhs["duration"] as? Double) ?? 0) / 1000.0
-            if duration > 0 && lDur > 0 && rDur > 0 {
-                return abs(lDur - duration) < abs(rDur - duration)
+        // 先按歌名匹配过滤，再按歌手匹配与时长接近度排序
+        let matchedSongs = songs.compactMap { song -> (id: Int, score: Double)? in
+            guard let songId = song["id"] as? Int,
+                  let candTitle = song["name"] as? String,
+                  isTitleMatch(expected: title, candidate: candTitle) else {
+                return nil
             }
-            return false
-        }
+            let artists = (song["artists"] as? [[String: Any]])?.compactMap { $0["name"] as? String } ?? []
+            let candArtist = artists.joined(separator: " ")
+            let artistPenalty: Double = (!artist.isEmpty && !isArtistMatch(expected: artist, candidate: candArtist)) ? 50.0 : 0.0
+            let songDur = ((song["duration"] as? Double) ?? 0) / 1000.0
+            let durDiff = (duration > 0 && songDur > 0) ? abs(songDur - duration) : 10.0
+            return (songId, artistPenalty + durDiff)
+        }.sorted { $0.score < $1.score }
 
-        for song in rankedSongs.prefix(3) {
+        for candidate in matchedSongs.prefix(3) {
             if Task.isCancelled { return nil }
-            guard let songId = song["id"] as? Int else { continue }
 
             var lyricComponents = URLComponents(string: "https://music.163.com/api/song/lyric")
             lyricComponents?.queryItems = [
-                URLQueryItem(name: "id", value: String(songId)),
+                URLQueryItem(name: "id", value: String(candidate.id)),
                 URLQueryItem(name: "lv", value: "1"),
                 URLQueryItem(name: "tv", value: "1")
             ]
@@ -180,7 +191,12 @@ nonisolated final class LyricsService: Sendable {
             return nil
         }
 
-        for candidate in candidates.prefix(2) {
+        let matchedCandidates = candidates.filter { cand in
+            let candTitle = (cand["song"] as? String) ?? ""
+            return isTitleMatch(expected: title, candidate: candTitle)
+        }
+
+        for candidate in matchedCandidates.prefix(2) {
             if Task.isCancelled { return nil }
             guard let id = candidate["id"] as? String,
                   let accesskey = candidate["accesskey"] as? String else {
@@ -288,5 +304,30 @@ nonisolated final class LyricsService: Sendable {
     /// 繁体转简体（系统内置转换，提升华语曲库检索命中率）
     private func toSimplifiedChinese(_ text: String) -> String {
         text.applyingTransform(StringTransform(rawValue: "Hant-Hans"), reverse: false) ?? text
+    }
+
+    /// 归一化字符串用于严格比对（繁转简、去括号、去标点空格、小写）
+    private func comparableKey(_ text: String) -> String {
+        let normalized = toSimplifiedChinese(normalizeTitle(text)).lowercased()
+        let allowed = normalized.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        return String(String.UnicodeScalarView(allowed))
+    }
+
+    private func isTitleMatch(expected: String, candidate: String) -> Bool {
+        let exp = comparableKey(expected)
+        let cand = comparableKey(candidate)
+        guard !exp.isEmpty && !cand.isEmpty else { return false }
+        if exp == cand { return true }
+        // 允许极轻微后缀差异（如副标题），但拒绝完全无关的歌名
+        if cand.contains(exp) && cand.count <= exp.count + 4 { return true }
+        if exp.contains(cand) && exp.count <= cand.count + 4 { return true }
+        return false
+    }
+
+    private func isArtistMatch(expected: String, candidate: String) -> Bool {
+        let exp = comparableKey(expected)
+        let cand = comparableKey(candidate)
+        guard !exp.isEmpty && !cand.isEmpty else { return true }
+        return cand.contains(exp) || exp.contains(cand)
     }
 }
