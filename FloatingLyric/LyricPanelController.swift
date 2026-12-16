@@ -37,9 +37,14 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
     static let shared = LyricPanelController()
 
     private var panel: FloatingLyricPanel?
+    private let centerXKey = "lyricPanelCenterX"
     private let originXKey = "lyricPanelOriginX"
     private let originYKey = "lyricPanelOriginY"
     private let hasSavedOriginKey = "lyricPanelHasSavedOrigin"
+
+    private var savedCenterX: CGFloat?
+    private var savedOriginY: CGFloat?
+    private var isAdjustingFrame = false
 
     private var isHiddenByUser: Bool {
         UserDefaults.standard.bool(forKey: "isLyricHidden")
@@ -64,7 +69,7 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
             return
         }
 
-        let initialRect = NSRect(x: 0, y: 0, width: 820, height: 180)
+        let initialRect = NSRect(x: 0, y: 0, width: 320, height: 80)
         let newPanel = FloatingLyricPanel(contentRect: initialRect)
         newPanel.delegate = self
 
@@ -122,18 +127,25 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
         panel.isMovableByWindowBackground = !locked
     }
 
-    // MARK: - 位置记忆与屏幕边界保护
+    // MARK: - 位置记忆（按水平中心锚定，窗口随歌词伸缩时不左右跳动）与屏幕边界保护
 
     private func restoreOrCenterPosition() {
         guard let panel = panel else { return }
         let defaults = UserDefaults.standard
         if defaults.bool(forKey: hasSavedOriginKey) {
-            let savedOrigin = NSPoint(
-                x: defaults.double(forKey: originXKey),
-                y: defaults.double(forKey: originYKey)
-            )
-            let clampedOrigin = clampOriginToVisibleScreens(savedOrigin, size: panel.frame.size)
-            panel.setFrameOrigin(clampedOrigin)
+            let y = CGFloat(defaults.double(forKey: originYKey))
+            let centerX: CGFloat
+            if defaults.object(forKey: centerXKey) != nil {
+                centerX = CGFloat(defaults.double(forKey: centerXKey))
+            } else {
+                // 兼容旧版仅保存 originX 的配置
+                centerX = CGFloat(defaults.double(forKey: originXKey)) + 410.0
+            }
+            let targetOrigin = NSPoint(x: centerX - panel.frame.width / 2.0, y: y)
+            let clampedOrigin = clampOriginToVisibleScreens(targetOrigin, size: panel.frame.size)
+            setPanelOriginProgrammatically(clampedOrigin)
+            savedCenterX = clampedOrigin.x + panel.frame.width / 2.0
+            savedOriginY = clampedOrigin.y
         } else {
             centerNearBottomOfMainScreen()
         }
@@ -145,7 +157,16 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
         let size = panel.frame.size
         let x = visibleFrame.midX - size.width / 2.0
         let y = visibleFrame.minY + 80.0
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        setPanelOriginProgrammatically(NSPoint(x: x, y: y))
+        savedCenterX = visibleFrame.midX
+        savedOriginY = y
+    }
+
+    private func setPanelOriginProgrammatically(_ origin: NSPoint) {
+        guard let panel = panel else { return }
+        isAdjustingFrame = true
+        panel.setFrameOrigin(origin)
+        isAdjustingFrame = false
     }
 
     private func clampOriginToVisibleScreens(_ origin: NSPoint, size: NSSize) -> NSPoint {
@@ -168,12 +189,29 @@ final class LyricPanelController: NSObject, NSWindowDelegate {
     }
 
     func windowDidMove(_ notification: Notification) {
-        guard let panel = panel else { return }
-        let origin = panel.frame.origin
+        guard !isAdjustingFrame, let panel = panel else { return }
+        let frame = panel.frame
+        let centerX = frame.midX
+        let originY = frame.origin.y
+        savedCenterX = centerX
+        savedOriginY = originY
+
         let defaults = UserDefaults.standard
-        defaults.set(origin.x, forKey: originXKey)
-        defaults.set(origin.y, forKey: originYKey)
+        defaults.set(Double(centerX), forKey: centerXKey)
+        defaults.set(Double(frame.origin.x), forKey: originXKey)
+        defaults.set(Double(originY), forKey: originYKey)
         defaults.set(true, forKey: hasSavedOriginKey)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard !isAdjustingFrame, let panel = panel,
+              let centerX = savedCenterX,
+              let originY = savedOriginY else { return }
+        // 歌词长短或字号变化引起窗口尺寸自适应时，保持水平中心锚点不动
+        let newOrigin = NSPoint(x: centerX - panel.frame.width / 2.0, y: originY)
+        if abs(panel.frame.origin.x - newOrigin.x) > 0.5 || abs(panel.frame.origin.y - newOrigin.y) > 0.5 {
+            setPanelOriginProgrammatically(newOrigin)
+        }
     }
 
     // MARK: - 跨桌面 / 全屏切换 / 多屏变更保活

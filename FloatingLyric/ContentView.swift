@@ -9,6 +9,9 @@ struct ContentView: View {
     @AppStorage("showStroke") private var showStroke: Bool = false
     @AppStorage("isClickThrough") private var isClickThrough: Bool = false
     @AppStorage("convertToSimplified") private var convertToSimplified: Bool = true
+    @AppStorage("maxLyricWidth") private var maxLyricWidth: Double = 600.0
+
+    @State private var isHovering: Bool = false
 
     private var themeColor: Color {
         switch lyricColor {
@@ -21,7 +24,7 @@ struct ContentView: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 6) {
             // --- 主歌词轨道 ---
             ZStack {
                 lyricText(musicManager.currentLyricText, size: CGFloat(fontSize), weight: .bold, opacity: 1.0)
@@ -46,11 +49,25 @@ struct ContentView: View {
                 .animation(.spring(response: 0.4, dampingFraction: 0.75, blendDuration: 0.1), value: musicManager.nextLyricText)
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 16)
-        // 固定水平容器宽度，避免长短歌词切换时窗口左右抖动
-        .frame(width: 820)
-        .background(Color.clear)
+        // 紧贴歌词文字本身的最小内边距，窗口随字号和句长自动伸缩，不再占用大片透明点击区
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(
+            // 未锁定时，鼠标移入显示淡淡的半透明边框提示实际范围；移开后恢复完全透明
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isHovering && !isClickThrough ? Color.black.opacity(0.18) : Color.clear)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(
+                            isHovering && !isClickThrough ? Color.white.opacity(0.28) : Color.clear,
+                            lineWidth: 1
+                        )
+                )
+        )
+        .animation(.easeInOut(duration: 0.18), value: isHovering)
+        .onHover { hovering in
+            isHovering = hovering
+        }
         .opacity(musicManager.isPlaying ? 1.0 : 0.0)
         .animation(.easeInOut(duration: 0.4), value: musicManager.isPlaying)
         .contextMenu {
@@ -85,6 +102,7 @@ struct ContentView: View {
             .multilineTextAlignment(.center)
             .lineLimit(3)
             .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: CGFloat(maxLyricWidth))
 
         if showStroke {
             baseText
