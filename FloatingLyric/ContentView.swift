@@ -53,17 +53,19 @@ struct ContentView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(
-            // 未锁定时，鼠标移入显示淡淡的半透明边框提示实际范围；移开后恢复完全透明
+            // 未锁定时，鼠标移入显示完整的半透明圆角边框提示实际范围；移开后恢复完全透明
+            // 使用 strokeBorder 向内描边并预留外边距，避免被窗口边缘裁切缺边
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isHovering && !isClickThrough ? Color.black.opacity(0.18) : Color.clear)
+                .fill(isHovering && !isClickThrough ? Color.black.opacity(0.22) : Color.clear)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(
-                            isHovering && !isClickThrough ? Color.white.opacity(0.28) : Color.clear,
-                            lineWidth: 1
+                        .strokeBorder(
+                            isHovering && !isClickThrough ? Color.white.opacity(0.45) : Color.clear,
+                            lineWidth: 1.5
                         )
                 )
         )
+        .padding(3)
         .animation(.easeInOut(duration: 0.18), value: isHovering)
         .onHover { hovering in
             isHovering = hovering
